@@ -57,16 +57,44 @@ export interface MemoryItem {
   last_recalled_at: string;
   forgotten: boolean;
   source: "auto" | "manual" | string;
+  pinned: boolean;
+  edited_at: string;
+}
+
+export type MemoryLinkType = "about" | "related" | "supersedes";
+
+export interface MemoryTopic {
+  id: string;
+  name: string;
+  aliases: string[];
+  created_at: string;
+  source: "auto" | "manual" | string;
+  count: number;
+}
+
+export interface MemoryLink {
+  id: string;
+  source: string;
+  target: string;
+  type: MemoryLinkType;
+  origin: "auto" | "manual" | string;
+  created_at: string;
 }
 
 export interface MemoryStats {
   active: number;
   forgotten: number;
   avg_retention: number;
+  pinned?: number;
+  topics?: number;
+  links?: number;
+  tombstones?: number;
 }
 
 export interface MemorySnapshot {
   items: MemoryItem[];
+  topics: MemoryTopic[];
+  links: MemoryLink[];
   stats: MemoryStats;
 }
 
@@ -108,3 +136,83 @@ export interface ThreadDetail {
 export type BackendState = "connecting" | "online" | "offline";
 
 export type StatusTone = "ok" | "demo" | "offline" | "loading";
+
+export interface StarsUser {
+  id: number;
+  username: string;
+  nickname: string;
+  affiliation: string;
+}
+
+export interface StarsUserStats {
+  favorites: number;
+  submissions: number;
+  reviews: number;
+}
+
+export interface StarsAuthor {
+  id: number;
+  nickname: string;
+  affiliation: string;
+}
+
+export interface StarsPaperStats {
+  views: number;
+  favorites: number;
+  reviews: number;
+  avg_score: number | null;
+}
+
+export interface StarsPaperSummary {
+  id: number;
+  manuscript_no: string;
+  title: string;
+  field: string;
+  abstract: string;
+  keywords: string;
+  created_at: string;
+  author: StarsAuthor;
+  stats: StarsPaperStats;
+  favorited: boolean;
+  reviewed: boolean;
+}
+
+export interface StarsReview {
+  id: number;
+  verdict: string;
+  score: number;
+  content: string;
+  created_at: string;
+  reviewer: {
+    nickname: string;
+    affiliation: string;
+  };
+}
+
+export interface StarsPaperDetail extends StarsPaperSummary {
+  content: string;
+  reviews: StarsReview[];
+}
+
+export interface StarsOverview {
+  papers: number;
+  scholars: number;
+  reviews: number;
+  favorites: number;
+  founded: string;
+}
+
+export interface StarsMeta {
+  overview: StarsOverview;
+  fields: string[];
+  verdicts: string[];
+}
+
+export interface StarsSessionPayload {
+  token: string;
+  user: StarsUser;
+  stats: StarsUserStats;
+}
+
+export type StarsScope = "all" | "favorites" | "mine";
+export type StarsSort = "latest" | "hot";

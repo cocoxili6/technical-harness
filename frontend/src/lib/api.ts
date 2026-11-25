@@ -1,6 +1,7 @@
 import type {
   Health,
   LearningProfile,
+  MemoryLinkType,
   MemorySnapshot,
   PaperAnalysis,
   Source,
@@ -91,6 +92,131 @@ export function deleteMemory(memoryId: string): Promise<MemorySnapshot> {
   return requestJson<MemorySnapshot>(
     `/api/memories/${encodeURIComponent(memoryId)}`,
     { method: "DELETE" },
+  );
+}
+
+export interface MemoryPatch {
+  text?: string;
+  kind?: string;
+  importance?: number;
+  pinned?: boolean;
+}
+
+export function updateMemory(
+  memoryId: string,
+  patch: MemoryPatch,
+): Promise<MemorySnapshot> {
+  return requestJson<MemorySnapshot>(
+    `/api/memories/${encodeURIComponent(memoryId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export function mergeMemory(
+  memoryId: string,
+  targetId: string,
+): Promise<MemorySnapshot> {
+  return requestJson<MemorySnapshot>(
+    `/api/memories/${encodeURIComponent(memoryId)}/merge`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_id: targetId }),
+    },
+  );
+}
+
+export function attachMemoryTopic(
+  memoryId: string,
+  name: string,
+): Promise<MemorySnapshot> {
+  return requestJson<MemorySnapshot>(
+    `/api/memories/${encodeURIComponent(memoryId)}/topics`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    },
+  );
+}
+
+export function createMemoryLink(
+  source: string,
+  target: string,
+  type: MemoryLinkType,
+): Promise<MemorySnapshot> {
+  return requestJson<MemorySnapshot>("/api/memories/links", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source, target, type }),
+  });
+}
+
+export function deleteMemoryLink(linkId: string): Promise<MemorySnapshot> {
+  return requestJson<MemorySnapshot>(
+    `/api/memories/links/${encodeURIComponent(linkId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function createMemoryTopic(name: string): Promise<MemorySnapshot> {
+  return requestJson<MemorySnapshot>("/api/memories/topics", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+}
+
+export function renameMemoryTopic(
+  topicId: string,
+  name: string,
+): Promise<MemorySnapshot> {
+  return requestJson<MemorySnapshot>(
+    `/api/memories/topics/${encodeURIComponent(topicId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    },
+  );
+}
+
+export function deleteMemoryTopic(topicId: string): Promise<MemorySnapshot> {
+  return requestJson<MemorySnapshot>(
+    `/api/memories/topics/${encodeURIComponent(topicId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function mergeMemoryTopic(
+  topicId: string,
+  targetId: string,
+): Promise<MemorySnapshot> {
+  return requestJson<MemorySnapshot>(
+    `/api/memories/topics/${encodeURIComponent(topicId)}/merge`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_id: targetId }),
+    },
+  );
+}
+
+export interface RebuildResult {
+  tagged: number;
+  batches: number;
+  candidates: number;
+  snapshot: MemorySnapshot;
+}
+
+export function rebuildMemoryGraph(force = false): Promise<RebuildResult> {
+  return requestJson<RebuildResult>(
+    `/api/memories/graph/rebuild${force ? "?force=true" : ""}`,
+    { method: "POST" },
   );
 }
 

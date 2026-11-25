@@ -24,6 +24,13 @@ class Settings(BaseSettings):
     context_token_budget: int = 28000
     context_keep_turns: int = 2
     context_catalog_limit: int = 40
+    mysql_host: str = "127.0.0.1"
+    mysql_port: int = 3307
+    mysql_user: str = "yantu"
+    mysql_password: str = ""
+    mysql_database: str = "yantu_stars"
+    mysql_ssl: bool = False
+    stars_session_days: int = 30
 
     @property
     def llm_configured(self) -> bool:

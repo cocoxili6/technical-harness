@@ -18,6 +18,7 @@ defineEmits<{
   (e: "close"): void;
   (e: "retry"): void;
   (e: "memories"): void;
+  (e: "stars"): void;
 }>();
 </script>
 
@@ -63,6 +64,23 @@ defineEmits<{
         />
       </svg>
       新的调研
+    </button>
+
+    <button class="stars-entry" type="button" @click="$emit('stars')">
+      <span class="stars-entry-glyph" aria-hidden="true">✦</span>
+      <span class="stars-entry-text">
+        <span class="stars-entry-name">群星闪耀</span>
+        <span class="stars-entry-sub">学报 · 一本正经</span>
+      </span>
+      <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path
+          d="M3 8h9M8.5 4.5 12 8l-3.5 3.5"
+          stroke="currentColor"
+          stroke-width="1.2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
     </button>
 
     <div class="threads-head">
@@ -237,6 +255,66 @@ defineEmits<{
 .new-thread:hover {
   border-color: var(--accent);
   background: rgba(166, 58, 43, 0.035);
+  color: var(--accent);
+}
+
+.stars-entry {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  margin-top: 9px;
+  padding: 8px 12px;
+  border: 1px dashed var(--line-strong);
+  background: rgba(166, 58, 43, 0.035);
+  color: var(--ink-soft);
+  text-align: left;
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.stars-entry-glyph {
+  flex: 0 0 auto;
+  color: var(--accent);
+  font-size: 13px;
+}
+
+.stars-entry-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.stars-entry-name {
+  font-family: var(--font-serif);
+  font-size: 12.5px;
+  letter-spacing: 0.06em;
+}
+
+.stars-entry-sub {
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+
+.stars-entry svg {
+  flex: 0 0 auto;
+  width: 13px;
+  height: 13px;
+  color: var(--line-strong);
+}
+
+.stars-entry:hover {
+  border-color: var(--accent);
+  background: rgba(166, 58, 43, 0.06);
+  color: var(--accent);
+}
+
+.stars-entry:hover svg {
   color: var(--accent);
 }
 

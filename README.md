@@ -5,7 +5,8 @@
 - 前端：Vue 3 + Vite + TypeScript
 - 后端：FastAPI + LangGraph
 - 模型：DeepSeek（OpenAI 兼容接口）
-- 交互：SSE 流式输出、检索轨迹、来源卡片、多轮短期记忆、按 token 预算滚动压缩的上下文、按遗忘曲线衰减的长期记忆、刷新恢复会话
+- 交互：SSE 流式输出、检索轨迹、来源卡片、多轮短期记忆、按 token 预算滚动压缩的上下文、按遗忘曲线衰减的长期记忆、可编辑的记忆主题图谱（2D / 3D）、刷新恢复会话
+- 彩蛋：群星闪耀学报 —— 用注册登录、投稿、同行评审、文献收录的正经流程，发表一本正经的不正经论文（MySQL 持久化）
 
 当前仓库是**本地可运行脚手架**，尚未发布到 Qoder Sites。未配置模型 Key 时自动进入演示模式，界面上的示例内容会明确标注。
 
@@ -17,21 +18,27 @@ backend/
     main.py              FastAPI 入口、SSE 协议、会话接口
     config.py            环境配置
     store.py             会话元数据 + 界面消息投影（进程内）
-    memory.py            长期记忆：遗忘曲线、持久化、自动抽取
+    memory.py            长期记忆：遗忘曲线、主题/关系图谱、持久化、自动抽取
+    stars/
+      store.py           群星闪耀：MySQL 建表/种子/账号/论文/评审/收录数据层
+      api.py             群星闪耀：注册登录、投稿、期刊目录、同行评审接口
     demo.py              未配置 Key 时的演示流
     agent/
       graph.py           LangGraph: prepare_context -> assistant <-> ToolNode
       compact.py         上下文管理：论文清单、工具结果归档、滚动摘要
       tools.py           arXiv / Google Scholar 检索工具
       prompts.py         研究向导系统提示词
+  scripts/
+    mysql_dev.py         项目内 MySQL 启停脚本（127.0.0.1:3307）
   requirements.txt
   Dockerfile
   .env.example
 frontend/
   src/
-    App.vue              工作台、会话状态、流式消费
-    components/          侧栏、会话、Markdown、轨迹、来源、输入框
+    App.vue              工作台、会话状态、流式消费、视图切换
+    components/          侧栏、会话、Markdown、轨迹、来源、输入框、群星闪耀学报
     lib/api.ts           HTTP + SSE 客户端
+    lib/starsApi.ts      群星闪耀 HTTP 客户端与登录态
   .env.example
 functions/
   app/index.ts           Qoder Sites Edge Function：FastAPI 同源代理
@@ -107,16 +114,82 @@ SERPER_API_KEY=你的Key
 
 启用后智能体多一个 `search_scholar` 工具：适合期刊/会议论文、综述和按引用量判断影响力；arXiv 工具继续负责最新预印本。每次调用消耗 1 次 Serper 查询额度，最多返回 8 条结果。未配置 Key 时该工具不会暴露给模型，其余功能不受影响。
 
-## 长期记忆（遗忘曲线）
+## 长期记忆（遗忘曲线 + 可编辑主题图谱）
 
-侧栏「长期记忆」卡片打开管理面板。记忆跨会话、跨重启生效，存放在 `backend/data/memories.json`（可用 `MEMORY_FILE` 改路径）。
+侧栏「长期记忆」卡片打开管理面板。记忆跨会话、跨重启生效，存放在 `backend/data/memories.json`（可用 `MEMORY_FILE` 改路径），v2 格式为 `items` + `topics` + `links` + `deleted_texts`。
+
+面板有三个视图，共用同一份数据：
+
+- **列表**：增、删、查、复习、置顶、编辑；活跃与淡忘分组。
+- **图谱（2D）**：记忆节点 + 主题节点 + 三类关系；支持搜索、按类别/淡忘筛选、缩放平移、拖拽节点、点节点打开右侧编辑表单、连线模式（属于 / 相关 / 替代）、新建主题、合并重复条目。节点位置会记在浏览器 `localStorage`，可一键重置布局。
+- **3D 漫游**：同一份图谱的只读三维巡览（Canvas 2D 自绘，无 WebGL 依赖）；拖拽旋转、滚轮缩放、点击节点仍会打开 2D 编辑表单。默认视角固定、不自动旋转，尊重 `prefers-reduced-motion`；手机端建议使用列表/2D。
+
+图谱的数据结构：
+
+- **主题节点**：稳定的研究方向、工具或资源（如“联邦学习隐私保护”“PyTorch”），自动抽取或手动创建；重命名会把旧名保留为别名，合并主题会把源主题名写成目标主题的别名，后续抽取优先复用别名。
+- **关系**：`属于`（记忆→主题）、`相关`（主题↔主题）、`替代`（新记忆→旧记忆）。被替代的旧记忆不再进入情景注入，但仍然保留在图中可查。
+- **抽取**：复用每轮对话后原本就有的那一次 LLM 调用，在同一次 JSON 输出里同时给出记忆、主题、替代关系和主题关联，不增加调用次数；提示词会把已有主题与近期记忆 id 一并发给模型，便于复用与更新。
+- **整理主题**：配置 Key 后，面板里的「整理主题」会用模型给还没有主题的存量记忆批量补主题（每批 30 条，最多 240 条），并建立主题间强关联；未配置时按钮禁用，仍可手动建主题和连线。
+
+写入、衰减与注入：
 
 - **写入**：每轮真实对话结束后，后台让 DeepSeek 抽取 0-3 条关于用户的稳定信息；按科研辅导场景分类：知识基础、学习偏好、方向兴趣、方向目标、阅读/复现进展、工具事实。目标和进展必须绑定具体方向，泛化目标（了解全景/找问题）由界面画像承担，不重复记录；相似记忆自动合并，也可在面板里手动添加。
+- **编辑保护**：手工编辑过的条目会记录 `edited_at`，自动抽取的相似合并不再覆盖它的正文和类别；删除会写入墓碑（相似度 ≥ 0.8 的自动抽取会被拒绝），手动重新添加同一内容会撤销墓碑。
+- **置顶**：置顶的记忆每轮都注入、不参与淘汰，也不会被 90 天进展过期规则挡掉；在面板里可随时取消。
 - **衰减**：每条记忆有稳定度 S（天），强度 `R = e^(−t/S)`，t 为距上次回想的天数。初始 S = `(3 + 3 × 重要度) × 类别系数`：背景/偏好 1.5，兴趣 1.2，目标/事实 1.0，进展 0.6；进展类无论 S 多高，90 天未更新即视为淡忘。
 - **强化**：记忆被当前问题命中、或面板里点「复习」，`S ← S × (1 + 1.5 × (1 − R)) + 0.5`，即越接近遗忘时复习，间隔拉得越长（间隔重复）。
-- **淡忘**：`R < 10%` 视为淡忘，不再注入回答；面板可恢复（强度回到 100%）或删除。最多保留 300 条，超出时优先淘汰最弱的淡忘记忆。
-- **注入（两层）**：稳定画像层（知识基础/学习偏好）每轮常驻，按类别取最强条目拼成 ≤120 字摘要；情景层（兴趣/目标/进展/事实）只注入与当前方向相关的记忆，检索时拼接会话主题与当前问题，最多 5 条、合计 ≤600 字。画像层不会因为常驻展示而强化，只有问题命中才触发强化。
-- 演示模式没有 LLM，自动抽取与记忆注入都不运行，面板仍可手动添加、复习和删除。
+- **淡忘**：`R < 10%` 视为淡忘，不再注入回答；面板可恢复（强度回到 100%）或删除。最多保留 300 条，置顶优先保留，其余按强度淘汰。
+- **注入（三层）**：置顶层（用户标记的记忆）每轮常驻；稳定画像层（知识基础/学习偏好）每轮常驻，按类别取最强条目拼成 ≤120 字摘要；情景层（兴趣/目标/进展/事实）同时走两条通道——字面重合检索 + 主题图谱检索（命中主题后沿「相关」扩 1 跳，取该主题下的记忆），合计最多 5 条、≤600 字。置顶与画像常驻不会因展示而强化，只有情景命中才触发强化。
+- 演示模式没有 LLM，自动抽取与「整理主题」不可用，记忆注入也不运行；面板仍可手动添加、编辑、连线、复习和删除。
+
+## 群星闪耀学报（MySQL）
+
+侧栏「群星闪耀」进入一本内部学报：注册学者账号 → 投稿 → 同行评审 → 收录文献。论文以正经期刊格式呈现（栏目、稿件编号、摘要、关键词、参考文献、评审结论与评分），内容是否正经由作者自行负责。
+
+- **注册 / 登录**：scrypt 密码哈希 + 服务端会话令牌（30 天有效），令牌随请求头 `X-Stars-Token` 发送，存在浏览器 `localStorage`
+- **投稿**：Markdown 正文；栏目、摘要、关键词是必填的“格式审查”；标题、作者署名与单位自动取自学者档案
+- **同行评审**：审稿结论（建议录用 / 小修后录用 / 大修后重审 / 建议拒稿 / 看不明白）+ 1–5 分严谨性评分；一位审稿人对一篇论文只能评审一次，作者不能自评
+- **收录**：收藏进入「我的文献库」；期刊目录支持标题/摘要/关键词检索、栏目筛选、最新/最热排序
+- **数据**：MySQL 持久化（`stars_users` / `stars_sessions` / `stars_papers` / `stars_reviews` / `stars_favorites`），首次启动自动建表并灌入 6 篇样例论文
+
+### 启动项目内 MySQL（Windows，免管理员）
+
+仓库自带一个开发用的 MySQL 管理脚本，数据在 `backend/data/mysql`，默认监听 `127.0.0.1:3307`，不影响系统已有的 3306 实例：
+
+```bat
+cd backend
+.venv\Scripts\python scripts\mysql_dev.py start
+```
+
+首次使用需创建库与账号（密码与 `backend/.env` 的 `MYSQL_PASSWORD` 一致）：
+
+```sql
+CREATE DATABASE IF NOT EXISTS yantu_stars CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS 'yantu'@'127.0.0.1' IDENTIFIED BY '你的密码';
+GRANT ALL PRIVILEGES ON yantu_stars.* TO 'yantu'@'127.0.0.1';
+FLUSH PRIVILEGES;
+```
+
+`backend/.env` 对应配置：
+
+```ini
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3307
+MYSQL_USER=yantu
+MYSQL_PASSWORD=你的密码
+MYSQL_DATABASE=yantu_stars
+MYSQL_SSL=false
+```
+
+已有 MySQL 服务时，直接改上述连接参数指向现有实例即可；远端库可设 `MYSQL_SSL=true` 启用 TLS。MySQL 未启动时研究台照常工作，「群星闪耀」接口会返回 503 并提示启动数据库。
+
+> 开发实例由 `--initialize-insecure` 初始化，root 为空密码且只监听 `127.0.0.1`；不要把这个端口暴露到局域网。
+
+停止实例：
+
+```bat
+.venv\Scripts\python scripts\mysql_dev.py stop
+```
 
 ## 架构
 
@@ -133,7 +206,7 @@ FastAPI
 ```
 
 - **LLM 短期记忆**：LangGraph `MemorySaver` 按 `thread_id` 保存消息序列。上下文由 `prepare_context` 节点管理，按 token 预算滚动压缩，详见下一节。
-- **长期记忆**：`MemoryStore` 抽取用户画像类信息并按遗忘曲线衰减，相关记忆在每轮对话前注入消息，详见上一节。
+- **长期记忆**：`MemoryStore` 抽取用户画像类信息并按遗忘曲线衰减；记忆、主题与关系构成可编辑图谱，相关记忆（含主题 1 跳扩展与置顶）在每轮对话前注入消息，详见上一节。
 - **界面恢复**：`ConversationStore` 额外保存一份界面投影（含检索轨迹和来源），刷新页面后可以通过 `/api/threads/{id}` 恢复。
 - **生命周期**：短期记忆在后端进程内，服务重启即清空；长期记忆在磁盘，重启后保留。前端只在 `localStorage` 记住当前会话 ID。
 
@@ -166,10 +239,30 @@ FastAPI
 - `GET /api/threads`：会话列表
 - `GET /api/threads/{thread_id}`：会话消息（含轨迹与来源）
 - `POST /api/chat/stream`：`{ "message": "...", "thread_id": "可选" }`
-- `GET /api/memories`：长期记忆列表（含强度、稳定度、是否淡忘）
-- `POST /api/memories`：`{ "text": "..." }` 手动添加记忆
+- `GET /api/memories`：长期记忆快照（items + topics + links + stats）
+- `POST /api/memories`：`{ "text": "...", "kind"?, "importance"? }` 手动添加记忆
+- `PATCH /api/memories/{id}`：`{ "text"?, "kind"?, "importance"?, "pinned"? }` 编辑记忆
+- `POST /api/memories/{id}/merge`：`{ "target_id": "..." }` 把该条合并到目标条目
 - `POST /api/memories/{id}/review`：复习一条记忆（强化稳定度）
-- `DELETE /api/memories/{id}`：删除一条记忆
+- `DELETE /api/memories/{id}`：删除一条记忆（写入墓碑）
+- `POST /api/memories/{id}/topics`：`{ "name": "..." }` 给记忆挂主题（不存在则创建）
+- `POST /api/memories/links`：`{ "source", "target", "type": "about|related|supersedes" }` 建立关系
+- `DELETE /api/memories/links/{id}`：删除一条关系
+- `POST /api/memories/topics`：创建主题
+- `PATCH /api/memories/topics/{id}`：重命名主题（旧名转别名）
+- `DELETE /api/memories/topics/{id}`：删除主题及其关系
+- `POST /api/memories/topics/{id}/merge`：合并主题
+- `POST /api/memories/graph/rebuild`：用模型给未标注的记忆补主题（可选 `?force=true` 重标全部，最多 240 条）
+
+群星闪耀（`/api/stars`，独立鉴权，使用 `X-Stars-Token` 而不是 `HARNESS_SHARED_TOKEN`）：
+
+- `POST /api/stars/register` / `/login` / `/logout`，`GET /me`
+- `GET /api/stars/overview`：期刊统计、栏目与审稿结论枚举
+- `GET /api/stars/papers`：`q`（检索）、`field`（栏目）、`sort=latest|hot`、`scope=all|favorites|mine`
+- `POST /api/stars/papers`：投稿
+- `GET /api/stars/papers/{id}`：论文详情（阅读数 +1）
+- `POST /api/stars/papers/{id}/reviews`：同行评审（重复评审 409，自评 403）
+- `POST /api/stars/papers/{id}/favorite`：收录 / 取消收录
 
 ## 配置项
 
@@ -187,6 +280,13 @@ FastAPI
 | `CONTEXT_KEEP_TURNS` | `2` | 压缩时保留最近几轮原文 |
 | `CONTEXT_CATALOG_LIMIT` | `40` | 每轮注入论文清单的最大条数 |
 | `HARNESS_SHARED_TOKEN` | 空 | 后端侧共享令牌；为空表示不校验 |
+| `MYSQL_HOST` | `127.0.0.1` | 群星闪耀数据库地址 |
+| `MYSQL_PORT` | `3307` | 群星闪耀数据库端口 |
+| `MYSQL_USER` | `yantu` | 群星闪耀数据库账号 |
+| `MYSQL_PASSWORD` | 空 | 群星闪耀数据库密码 |
+| `MYSQL_DATABASE` | `yantu_stars` | 群星闪耀数据库名 |
+| `MYSQL_SSL` | `false` | 连接数据库时是否启用 TLS |
+| `STARS_SESSION_DAYS` | `30` | 学者登录令牌有效期（天） |
 
 `HARNESS_SHARED_TOKEN` 与 Edge Function 配合使用。本地经 Vite 代理直连后端时保持为空，否则请求会 401。
 
@@ -222,7 +322,7 @@ CORS_ORIGINS=https://你的站点域名
 
 ### 2. 配置 Edge Function
 
-`functions/app/index.ts` 已实现白名单代理：`/api/health`、`/api/threads`、`/api/threads/{id}`、`/api/chat/stream`、`/api/memories`（含复习与删除）。它不暴露任意上游，也不把令牌返回给浏览器。
+`functions/app/index.ts` 已实现白名单代理：`/api/health`、`/api/threads`、`/api/threads/{id}`、`/api/chat/stream`，以及 `/api/memories` 命名空间下的 GET/POST/PATCH/DELETE（记忆增删改查、主题、关系、重建；JSON 请求体上限 16 KB）。它不暴露任意上游，也不把令牌返回给浏览器。
 
 在 Qoder Sites 中为该 Function 声明并配置两个 Secret：
 
@@ -253,6 +353,7 @@ VITE_API_BASE=/functions/v1/app npm run build
 - Function 设置了 5 分钟上游超时；平台本身可能还有更短的执行时限，长调研需要拆分或改轮询方案。
 - 公开站点意味着任何人都能调用这个代理并消耗你的模型额度。建议把站点设为受控访问，或再加应用级限流/登录。
 - 不使用代理、让前端直连 FastAPI 也可行：`VITE_API_BASE=https://api.example.com`，并把站点域名加入 `CORS_ORIGINS`。这样更简单，但后端 API 对公网开放。
+- 群星闪耀依赖 MySQL 与个人登录态，当前 Edge Function 白名单未包含 `/api/stars`；若要随站点发布，需要扩展代理路径并保证后端可访问 MySQL。
 
 ## 验证记录（2026-11-20）
 
@@ -265,9 +366,11 @@ VITE_API_BASE=/functions/v1/app npm run build
 | 长期记忆（遗忘曲线 + 持久化） | 通过：单元检查（相似合并、相关检索、30 天衰减 R=0.08 判定淡忘、复习复活、重载持久化）；API 增删查复习；浏览器面板添加/复习/删除、活跃与淡忘分组、侧栏计数同步；后端重启后记忆保留 |
 | 长期记忆两层注入 | 通过：画像层仅含知识基础/学习偏好且常驻（≤120 字）、情景层含兴趣/目标/进展/事实并仅注入方向相关问题（≤5 条 / ≤600 字）、会话主题参与检索（追问不丢方向）、无关情景不注入、类别衰减系数与进展 90 天过期生效 |
 | 长期记忆自动抽取（DeepSeek） | 未验证：抽取逻辑已接入，等待 API Key 实测 |
+| 记忆主题图谱（2026-11-25） | 通过：数据层 8 项离线检查（主题通道、相关主题 1 跳、替代过滤、置顶注入、抽取 topics/supersedes/topic_links、墓碑防重加、批量重建、JSON 容错）；API 增删改查/合并/连线/主题重命名 422 校验；浏览器实测 6 条记忆 / 5 主题 / 10 连线：2D 布局与筛选、点节点编辑、改文本与置顶、主题重命名保留别名、连线建立、3D 绘制与旋转、3D 点击打开编辑器；前端类型检查/构建通过 |
 | 上下文管理（归档 + 滚动摘要，2026-11-23） | 通过：59 项离线检查（38 项模块单测：估算/去重/归档/切点/降级/纪要渲染；21 项图级集成：工具循环→清单→归档→压缩→纪要注入、裁剪后工具调用配对完整）；真实 DeepSeek 长对话待 Key |
 | DeepSeek 官方接口 | 未验证：等待你提供 API Key |
 | Qoder Sites Edge 代理 | 未验证：未部署；本机未安装 Deno，未执行 `deno check` |
+| 群星闪耀（2026-11-25） | 通过：MySQL 自动建表/种子；注册→登录→投稿→评审→收录→检索/筛选/排序；重复评审 409、作者自评 403、未登录访问个人库 401；浏览器实测视图切换、评审与收录、刷新后登录态保留；类型检查与生产构建通过 |
 | 前端类型检查 / 生产构建 | 通过 |
 
 真实分支的 mock 只验证了“LangGraph + ChatOpenAI 兼容协议 + 工具 + SSE + 前端”的链路，不证明 DeepSeek 账号、额度和网络可用性。

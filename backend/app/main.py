@@ -5,15 +5,17 @@ from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, Field
+from pymysql import MySQLError
 
 from .agent.analysis import PaperAnalyzer, PaperInput, demo_analysis
 from .agent.graph import build_agent
 from .config import get_settings
 from .demo import build_demo_reply, build_demo_sources
 from .memory import KIND_LABELS, MemoryStore
+from .stars.api import init_stars, stars_router
 from .store import ConversationStore, ThreadRecord
 
 logging.basicConfig(level=logging.INFO)
@@ -59,7 +61,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS", "DELETE"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -119,6 +121,41 @@ class MemoryCreate(BaseModel):
     importance: int = Field(default=3, ge=1, le=5)
 
 
+class MemoryUpdate(BaseModel):
+    text: Optional[str] = Field(default=None, min_length=1, max_length=300)
+    kind: Optional[
+        Literal["interest", "background", "goal", "preference", "progress", "fact"]
+    ] = None
+    importance: Optional[int] = Field(default=None, ge=1, le=5)
+    pinned: Optional[bool] = None
+
+
+class MemoryMerge(BaseModel):
+    target_id: str = Field(min_length=1, max_length=64)
+
+
+class MemoryTopicAttach(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class LinkCreate(BaseModel):
+    source: str = Field(min_length=1, max_length=64)
+    target: str = Field(min_length=1, max_length=64)
+    type: Literal["about", "related", "supersedes"]
+
+
+class TopicCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class TopicUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class TopicMerge(BaseModel):
+    target_id: str = Field(min_length=1, max_length=64)
+
+
 def message_for_agent(
     message: str,
     profile: Optional[LearningProfile],
@@ -130,7 +167,14 @@ def message_for_agent(
     if memory_context:
         lines = []
         summary = str(memory_context.get("summary") or "")
+        pinned = memory_context.get("pinned") or []
         episodic = memory_context.get("episodic") or []
+        if pinned:
+            lines.append("置顶（用户标记为始终参考）：")
+            lines.extend(
+                f"- [{KIND_LABELS.get(item.kind, item.kind)}] {item.text}"
+                for item in pinned
+            )
         if summary:
             lines.append(f"稳定画像（常驻）：{summary}")
         if episodic:
@@ -471,7 +515,7 @@ def health() -> dict:
         else "arXiv + OpenAlex",
         "memory": (
             "short-term in-process with rolling summary · "
-            "long-term on disk (Ebbinghaus decay)"
+            "long-term on disk (Ebbinghaus decay + editable topic graph)"
         ),
     }
 
@@ -553,6 +597,36 @@ def add_memory(payload: MemoryCreate) -> dict:
     return memory_store.snapshot()
 
 
+@router.patch("/memories/{memory_id}")
+def update_memory(memory_id: str, payload: MemoryUpdate) -> dict:
+    if not payload.model_dump(exclude_none=True):
+        raise HTTPException(status_code=422, detail="至少提供一个要修改的字段")
+    try:
+        updated = memory_store.update(
+            memory_id,
+            text=payload.text,
+            kind=payload.kind,
+            importance=payload.importance,
+            pinned=payload.pinned,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="记忆不存在")
+    return memory_store.snapshot()
+
+
+@router.post("/memories/{memory_id}/merge")
+def merge_memory(memory_id: str, payload: MemoryMerge) -> dict:
+    try:
+        merged = memory_store.merge_memories(memory_id, payload.target_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not merged:
+        raise HTTPException(status_code=404, detail="记忆不存在")
+    return memory_store.snapshot()
+
+
 @router.post("/memories/{memory_id}/review")
 def review_memory(memory_id: str) -> dict:
     if not memory_store.review(memory_id):
@@ -567,7 +641,96 @@ def delete_memory(memory_id: str) -> dict:
     return memory_store.snapshot()
 
 
+@router.post("/memories/{memory_id}/topics")
+def attach_memory_topic(memory_id: str, payload: MemoryTopicAttach) -> dict:
+    try:
+        attached = memory_store.attach_topic(memory_id, payload.name, origin="manual")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not attached:
+        raise HTTPException(status_code=404, detail="记忆不存在")
+    return memory_store.snapshot()
+
+
+@router.post("/memories/links")
+def create_link(payload: LinkCreate) -> dict:
+    try:
+        memory_store.add_link(
+            payload.source, payload.target, payload.type, origin="manual"
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return memory_store.snapshot()
+
+
+@router.delete("/memories/links/{link_id}")
+def delete_link(link_id: str) -> dict:
+    if not memory_store.remove_link(link_id):
+        raise HTTPException(status_code=404, detail="关系不存在")
+    return memory_store.snapshot()
+
+
+@router.post("/memories/topics")
+def create_topic(payload: TopicCreate) -> dict:
+    if memory_store.add_topic(payload.name, source="manual") is None:
+        raise HTTPException(status_code=422, detail="主题不可用（可能已被删除）")
+    return memory_store.snapshot()
+
+
+@router.patch("/memories/topics/{topic_id}")
+def update_topic(topic_id: str, payload: TopicUpdate) -> dict:
+    try:
+        renamed = memory_store.rename_topic(topic_id, payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not renamed:
+        raise HTTPException(status_code=404, detail="主题不存在")
+    return memory_store.snapshot()
+
+
+@router.delete("/memories/topics/{topic_id}")
+def delete_topic(topic_id: str) -> dict:
+    if not memory_store.delete_topic(topic_id):
+        raise HTTPException(status_code=404, detail="主题不存在")
+    return memory_store.snapshot()
+
+
+@router.post("/memories/topics/{topic_id}/merge")
+def merge_topic(topic_id: str, payload: TopicMerge) -> dict:
+    try:
+        merged = memory_store.merge_topics(topic_id, payload.target_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not merged:
+        raise HTTPException(status_code=404, detail="主题不存在")
+    return memory_store.snapshot()
+
+
+@router.post("/memories/graph/rebuild")
+async def rebuild_memory_graph(force: bool = False) -> dict:
+    try:
+        result = await memory_store.rebuild_graph(force=force)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {**result, "snapshot": memory_store.snapshot()}
+
+
 app.include_router(router)
+app.include_router(stars_router)
+
+
+@app.on_event("startup")
+def _startup_stars() -> None:
+    init_stars()
+
+
+@app.exception_handler(MySQLError)
+async def _stars_db_unavailable(_request: Request, exc: MySQLError) -> JSONResponse:
+    logger.warning("stars mysql error: %s", exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "群星闪耀数据库暂不可用，请确认本地 MySQL 已启动。"},
+    )
 
 
 @app.get("/")

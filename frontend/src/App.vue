@@ -10,6 +10,7 @@ import ConversationView from "./components/ConversationView.vue";
 import MemoryPanel from "./components/MemoryPanel.vue";
 import ResearchComposer from "./components/ResearchComposer.vue";
 import Sidebar from "./components/Sidebar.vue";
+import StarsView from "./components/StarsView.vue";
 import { getHealth, getThread, listMemories, listThreads, streamChat } from "./lib/api";
 import { createId } from "./lib/format";
 import { isEmptyProfile } from "./lib/profile";
@@ -24,6 +25,7 @@ import type {
 } from "./types";
 
 const ACTIVE_KEY = "yantu.activeThread";
+const STARS_HASH = "#/stars";
 
 const starters = [
   "我学过机器学习基础，想入门联邦学习隐私保护，每周能读 6 小时论文，帮我排一条阅读路线。",
@@ -31,6 +33,11 @@ const starters = [
   "如何为一篇 RL 论文设计可信的消融实验？",
 ];
 
+type AppView = "chat" | "stars";
+
+const view = ref<AppView>(
+  window.location.hash.startsWith(STARS_HASH) ? "stars" : "chat",
+);
 const health = ref<Health | null>(null);
 const backendState = ref<BackendState>("connecting");
 const threads = ref<ThreadSummary[]>([]);
@@ -136,6 +143,26 @@ async function refreshMemoryStats(): Promise<void> {
 
 function closeSidebar(): void {
   mobileSidebarOpen.value = false;
+}
+
+function applyHash(): void {
+  view.value = window.location.hash.startsWith(STARS_HASH) ? "stars" : "chat";
+  if (view.value === "stars") closeSidebar();
+}
+
+function openStars(): void {
+  window.location.hash = STARS_HASH;
+}
+
+function closeStars(): void {
+  view.value = "chat";
+  if (window.location.hash.startsWith(STARS_HASH)) {
+    window.history.replaceState(
+      null,
+      "",
+      window.location.pathname + window.location.search,
+    );
+  }
 }
 
 function openMemories(): void {
@@ -375,6 +402,7 @@ async function send(text: string): Promise<void> {
 }
 
 onMounted(async () => {
+  window.addEventListener("hashchange", applyHash);
   await refreshHealth();
   if (backendReady.value) {
     await refreshThreads();
@@ -384,14 +412,15 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener("hashchange", applyHash);
   controller?.abort();
 });
 </script>
 
 <template>
-  <a class="skip-link" href="#main-scroll">跳到主要内容</a>
+  <a v-if="view === 'chat'" class="skip-link" href="#main-scroll">跳到主要内容</a>
 
-  <div class="app-shell">
+  <div v-if="view === 'chat'" class="app-shell">
     <Sidebar
       :threads="threads"
       :active-thread-id="activeThreadId"
@@ -405,6 +434,7 @@ onBeforeUnmount(() => {
       @close="closeSidebar"
       @retry="reconnect"
       @memories="openMemories"
+      @stars="openStars"
     />
 
     <main class="main">
@@ -559,8 +589,11 @@ onBeforeUnmount(() => {
     </main>
   </div>
 
+  <StarsView v-else @back="closeStars" />
+
   <MemoryPanel
-    v-if="memoriesOpen"
+    v-if="view === 'chat' && memoriesOpen"
+    :llm-configured="health?.llm_configured ?? false"
     @close="memoriesOpen = false"
     @changed="memoryStats = $event"
   />
