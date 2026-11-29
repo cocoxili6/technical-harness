@@ -6,7 +6,7 @@
 - 后端：FastAPI + LangGraph
 - 模型：DeepSeek（OpenAI 兼容接口）
 - 交互：SSE 流式输出、检索轨迹、来源卡片、多轮短期记忆、按 token 预算滚动压缩的上下文、按遗忘曲线衰减的长期记忆、可编辑的记忆主题图谱（2D / 3D）、刷新恢复会话
-- 彩蛋：群星闪耀学报 —— 用注册登录、投稿、同行评审、文献收录的正经流程，发表一本正经的不正经论文（MySQL 持久化）
+- 彩蛋：群星闪耀学报 —— 用注册登录、投稿、同行评审、文献收录的正经流程，发表一本正经的不正经论文（Supabase PostgreSQL 持久化）
 
 当前仓库是**本地可运行脚手架**，尚未发布到 Qoder Sites。未配置模型 Key 时自动进入演示模式，界面上的示例内容会明确标注。
 
@@ -27,7 +27,7 @@ backend/
     memory.py            长期记忆遗忘曲线、检索、主题图谱算法与自动抽取提示词
     memory_ops.py        长期记忆服务层：快照组装、相似合并/墓碑、主题与关系、整理主题
     stars/
-      store.py           群星闪耀：MySQL 建表/种子、账号钱包、论文/评审/收录/沙龙数据层
+      store.py           群星闪耀：Supabase 建表迁移/种子、账号钱包、论文/评审/收录/沙龙数据层
       api.py             群星闪耀：注册登录、投稿、期刊目录、评审、沙龙与会员接口
       salon.py           值班编辑提示词、单论文串行锁、真实/演示流式回复
     demo.py              未配置 Key 时的演示流
@@ -37,7 +37,6 @@ backend/
       tools.py           arXiv / Google Scholar 检索工具
       prompts.py         研究向导系统提示词
   scripts/
-    mysql_dev.py         项目内 MySQL 启停脚本（127.0.0.1:3307）
   requirements.txt
   Dockerfile
   .env.example
@@ -153,7 +152,7 @@ SERPER_API_KEY=你的Key
 - **注入（三层）**：置顶层（用户标记的记忆）每轮常驻；稳定画像层（知识基础/学习偏好）每轮常驻，按类别取最强条目拼成 ≤120 字摘要；情景层（兴趣/目标/进展/事实）同时走两条通道——字面重合检索 + 主题图谱检索（命中主题后沿「相关」扩 1 跳，取该主题下的记忆），合计最多 5 条、≤600 字。置顶与画像常驻不会因展示而强化，只有情景命中才触发强化。
 - 演示模式没有 LLM，自动抽取与「整理主题」不可用，记忆注入也不运行；面板仍可手动添加、编辑、连线、复习和删除。
 
-## 群星闪耀学报（MySQL）
+## 群星闪耀学报（Supabase）
 
 侧栏「群星闪耀」进入一本内部学报：注册学者账号 → 投稿 → 同行评审 → 收录文献。论文以正经期刊格式呈现（栏目、稿件编号、摘要、关键词、参考文献、评审结论与评分），内容是否正经由作者自行负责。
 
@@ -164,46 +163,22 @@ SERPER_API_KEY=你的Key
 - **学术沙龙**：论文详情页的公开讨论区，访客可查看；桌面端以文章右侧常驻栏展示，滚读正文时保持可见，窄屏回落为正文下方。「值班编辑」由 AI 扮演，只接收当前论文与该沙龙最近 24 条消息作为上下文，不接入长期记忆、工具或其他论文，回答按标准的科研评审语气展开
 - **头像**：按昵称确定性生成印章式头像；会员带星标，AI 值班编辑使用「编」章
 - **会员与计费**：首次模拟充值即成为会员；每次向值班编辑发言扣 ¥0.02（可用 `STARS_SALON_PRICE_CENTS` 调整），余额不足不能发言。充值档位 ¥1 / ¥5 / ¥20，**仅为站内模拟余额，不接入真实支付**
-- **并发控制**：钱包使用 MySQL 条件更新原子扣减，防并发超支；同一论文的 AI 回复按论文串行（进程内 `asyncio.Lock`），避免多人同时发言时上下文互相踩踏；生成失败或客户端断流自动退款并写入钱包流水
-- **数据**：MySQL 持久化（`stars_users` / `stars_sessions` / `stars_papers` / `stars_reviews` / `stars_favorites` / `stars_salon_messages` / `stars_wallet_ledger`），首次启动自动建表、灌入 6 篇样例论文与一条示例沙龙讨论
+- **并发控制**：钱包使用 PostgreSQL 条件更新原子扣减，防并发超支；同一论文的 AI 回复按论文串行（进程内 `asyncio.Lock`），避免多人同时发言时上下文互相踩踏；生成失败或客户端断流自动退款并写入钱包流水
+- **数据**：Supabase PostgreSQL 持久化（`stars_users` / `stars_sessions` / `stars_papers` / `stars_reviews` / `stars_favorites` / `stars_salon_messages` / `stars_wallet_ledger`），与主应用共用 `SUPABASE_DB_URL`；首次启动自动灌入 6 篇样例论文与一条示例沙龙讨论
 
-### 启动项目内 MySQL（Windows，免管理员）
+### 建表（Supabase）
 
-仓库自带一个开发用的 MySQL 管理脚本，数据在 `backend/data/mysql`，默认监听 `127.0.0.1:3307`，不影响系统已有的 3306 实例：
+群星闪耀使用独立学者账号，不经过 Supabase Auth。表结构位于 `backend/migrations/0003_stars.sql`，首次部署时在 Supabase SQL Editor 执行一次即可（可重复执行）：
 
-```bat
-cd backend
-.venv\Scripts\python scripts\mysql_dev.py start
-```
+- 七张 `stars_*` 表开启 RLS 且不建策略，并回收 `anon` / `authenticated` 表权限：浏览器端即使拿到 publishable key 也读不到这些数据
+- 后端使用 `SUPABASE_DB_URL` 的 `postgres` 连接，表属主绕过 RLS，负责全部读写
+- 群星数据库不可用时研究台照常工作，「群星闪耀」接口返回 503
 
-首次使用需创建库与账号（密码与 `backend/.env` 的 `MYSQL_PASSWORD` 一致）：
-
-```sql
-CREATE DATABASE IF NOT EXISTS yantu_stars CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER IF NOT EXISTS 'yantu'@'127.0.0.1' IDENTIFIED BY '你的密码';
-GRANT ALL PRIVILEGES ON yantu_stars.* TO 'yantu'@'127.0.0.1';
-FLUSH PRIVILEGES;
-```
-
-`backend/.env` 对应配置：
+不需要本地 MySQL。`backend/.env` 中与群星相关的配置只剩：
 
 ```ini
-MYSQL_HOST=127.0.0.1
-MYSQL_PORT=3307
-MYSQL_USER=yantu
-MYSQL_PASSWORD=你的密码
-MYSQL_DATABASE=yantu_stars
-MYSQL_SSL=false
-```
-
-已有 MySQL 服务时，直接改上述连接参数指向现有实例即可；远端库可设 `MYSQL_SSL=true` 启用 TLS。MySQL 未启动时研究台照常工作，「群星闪耀」接口会返回 503 并提示启动数据库。
-
-> 开发实例由 `--initialize-insecure` 初始化，root 为空密码且只监听 `127.0.0.1`；不要把这个端口暴露到局域网。
-
-停止实例：
-
-```bat
-.venv\Scripts\python scripts\mysql_dev.py stop
+STARS_SESSION_DAYS=30
+STARS_SALON_PRICE_CENTS=2
 ```
 
 ## 架构
@@ -304,13 +279,7 @@ FastAPI ──▶ Supabase PostgreSQL (RLS + user_id 条件)
 | `SUPABASE_JWT_ISSUER` | 空 | `https://<project-ref>.supabase.co/auth/v1` |
 | `SUPABASE_JWT_AUDIENCE` | `authenticated` | access token audience |
 | `SUPABASE_JWKS_URL` | 空 | Supabase Auth JWKS endpoint |
-| `SUPABASE_DB_URL` | 空 | 后端 PostgreSQL session pooler URL，使用 `postgresql+asyncpg://` scheme |
-| `MYSQL_HOST` | `127.0.0.1` | 群星闪耀数据库地址 |
-| `MYSQL_PORT` | `3307` | 群星闪耀数据库端口 |
-| `MYSQL_USER` | `yantu` | 群星闪耀数据库账号 |
-| `MYSQL_PASSWORD` | 空 | 群星闪耀数据库密码 |
-| `MYSQL_DATABASE` | `yantu_stars` | 群星闪耀数据库名 |
-| `MYSQL_SSL` | `false` | 连接数据库时是否启用 TLS |
+| `SUPABASE_DB_URL` | 空 | 后端 PostgreSQL session pooler URL，使用 `postgresql+asyncpg://` scheme；群星闪耀共用此连接 |
 | `STARS_SESSION_DAYS` | `30` | 学者登录令牌有效期（天） |
 | `STARS_SALON_PRICE_CENTS` | `2` | 学术沙龙每次 AI 发言扣除的站内余额（分） |
 
@@ -358,6 +327,8 @@ SUPABASE_DB_URL=postgresql+asyncpg://postgres.<project-ref>:<URL-encoded-passwor
 HARNESS_SHARED_TOKEN=<long-random-secret>
 ```
 
+首次连接新的 Supabase 项目时，先在 SQL Editor 依次执行 `backend/migrations/0001_user_data.sql`、`0002_memory_graph.sql`、`0003_stars.sql`。群星闪耀的表已启用 RLS 并回收匿名权限，只需后端 `SUPABASE_DB_URL` 即可读写。
+
 后端需要公网 HTTPS、至少 5 分钟的流式连接时长。反向代理须关闭响应缓冲，Nginx 可设置 `proxy_buffering off;`。
 
 ### 2. 配置 Edge Function
@@ -389,8 +360,8 @@ Function 上游超时设为 5 分钟，实际可用时长还受 Qoder 平台限�
 
 - 公开站点意味着任何人都能调用这个代理并消耗你的模型额度。建议把站点设为受控访问，或再加应用级限流/登录。
 - 不使用代理、让前端直连 FastAPI 也可行：`VITE_API_BASE=https://api.example.com`，并把站点域名加入 `CORS_ORIGINS`。这样更简单，但后端 API 对公网开放。
-- 群星闪耀依赖 MySQL 与个人登录态，当前 Edge Function 白名单未包含 `/api/stars`；若要随站点发布，需要扩展代理路径并保证后端可访问 MySQL。
-- 沙龙的按论文串行锁是进程内的：单进程 uvicorn 已满足本机使用；多 worker 或多实例部署需替换为 Redis / MySQL `GET_LOCK` 等分布式锁。站内余额是演示计费，未接入真实支付与对账。
+- 群星闪耀依赖 Supabase PostgreSQL 与个人登录态，当前 Edge Function 白名单未包含 `/api/stars`；若要随站点发布，需要扩展代理路径。
+- 沙龙的按论文串行锁是进程内的：单进程 uvicorn 已满足本机使用；多 worker 或多实例部署需替换为 Redis / PostgreSQL advisory lock 等分布式锁。站内余额是演示计费，未接入真实支付与对账。
 
 ## 历史验证记录（2026-11-20）
 
@@ -409,6 +380,7 @@ Function 上游超时设为 5 分钟，实际可用时长还受 Qoder 平台限�
 | DeepSeek 官方接口 | 未验证：等待你提供 API Key |
 | Qoder Sites Edge 代理 | 未验证：未部署；本机未安装 Deno，未执行 `deno check` |
 | 群星闪耀（2026-11-25） | 通过：MySQL 自动建表/种子；注册→登录→投稿→评审→收录→检索/筛选/排序；重复评审 409、作者自评 403、未登录访问个人库 401；浏览器实测视图切换、评审与收录、刷新后登录态保留；类型检查与生产构建通过 |
+| 群星闪耀迁移 Supabase（2026-11-29） | 通过：`0003_stars.sql` 建 7 张表并启用 RLS、回收 anon/authenticated 权限（REST 直查 401）；种子 6 篇/7 学者/5 评审/6 收藏与 MySQL 版一致；注册→登录→检索/热度排序→收藏切换→评审（重复 409）→非会员 403→充值→投稿→沙龙 DeepSeek 流式回复扣费（100→98 分）→登出全链路通过；46 项后端测试通过；浏览器 UI 未回归（前端代码未改，接口契约不变） |
 | 学术沙龙与会员计费（2026-11-25） | 通过：非会员发言 403；充值入会、余额展示、SSE 流式回复与按次扣费；客户端断流自动退款；低余额 8 并发恰好成功 2 次、余额归零；两会员同论文 4 并发全部回复且各扣 4 分；浏览器实测头像、沙龙、会员中心、充值、非会员门禁；类型检查与生产构建通过 |
 | 论文详情双栏（2026-11-26） | 通过：1440 宽度下正文与右侧常驻沙龙双栏、沙龙内部滚动并自动跟随最新消息、登录态输入框可见；900 宽度回落为正文下方全宽沙龙；类型检查与生产构建通过 |
 | 前端类型检查 / 生产构建 | 通过 |

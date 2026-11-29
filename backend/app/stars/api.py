@@ -35,15 +35,15 @@ stars_router = APIRouter(prefix="/api/stars", tags=["stars"])
 RECHARGE_TIERS = (100, 500, 2000)
 
 
-def init_stars() -> None:
+async def init_stars() -> None:
     try:
-        store.ensure_ready()
+        await store.ensure_ready()
     except Exception as exc:  # 数据库不可用时不影响研究台本身
         logger.warning("stars journal unavailable: %s", exc)
 
 
-def ensure_db() -> None:
-    store.ensure_ready()
+async def ensure_db() -> None:
+    await store.ensure_ready()
 
 
 class RegisterIn(BaseModel):
@@ -141,12 +141,12 @@ class ReviewIn(BaseModel):
         return value
 
 
-def optional_user(
+async def optional_user(
     x_stars_token: Optional[str] = Header(default=None, alias="X-Stars-Token"),
 ) -> Optional[Dict[str, Any]]:
     if not x_stars_token:
         return None
-    return store.user_for_token(x_stars_token)
+    return await store.user_for_token(x_stars_token)
 
 
 def require_user(user: Optional[Dict[str, Any]] = Depends(optional_user)) -> Dict[str, Any]:
@@ -155,9 +155,9 @@ def require_user(user: Optional[Dict[str, Any]] = Depends(optional_user)) -> Dic
     return user
 
 
-def _membership_payload(user_id: int) -> Dict[str, Any]:
+async def _membership_payload(user_id: int) -> Dict[str, Any]:
     return {
-        "stats": store.user_stats(user_id),
+        "stats": await store.user_stats(user_id),
         "price_cents": settings.stars_salon_price_cents,
         "tiers": list(RECHARGE_TIERS),
     }
@@ -170,9 +170,9 @@ def _sse(event: str, data: Dict[str, Any]) -> str:
 
 
 @stars_router.get("/overview", dependencies=[Depends(ensure_db)])
-def stars_overview() -> Dict[str, Any]:
+async def stars_overview() -> Dict[str, Any]:
     return {
-        "overview": store.overview(),
+        "overview": await store.overview(),
         "fields": FIELDS,
         "verdicts": VERDICTS,
         "salon_price_cents": settings.stars_salon_price_cents,
@@ -181,54 +181,64 @@ def stars_overview() -> Dict[str, Any]:
 
 
 @stars_router.post("/register", dependencies=[Depends(ensure_db)])
-def stars_register(payload: RegisterIn) -> Dict[str, Any]:
+async def stars_register(payload: RegisterIn) -> Dict[str, Any]:
     try:
-        user = store.register(
+        user = await store.register(
             payload.username, payload.password, payload.nickname, payload.affiliation
         )
     except UsernameTaken:
         raise HTTPException(status_code=409, detail="这个账号已经被别的学者占用了。")
-    token = store.create_session(user["id"])
-    return {"token": token, "user": user, "stats": store.user_stats(user["id"])}
+    token = await store.create_session(user["id"])
+    return {
+        "token": token,
+        "user": user,
+        "stats": await store.user_stats(user["id"]),
+    }
 
 
 @stars_router.post("/login", dependencies=[Depends(ensure_db)])
-def stars_login(payload: LoginIn) -> Dict[str, Any]:
-    user = store.authenticate(payload.username, payload.password)
+async def stars_login(payload: LoginIn) -> Dict[str, Any]:
+    user = await store.authenticate(payload.username, payload.password)
     if user is None:
         raise HTTPException(status_code=401, detail="账号或密码不正确。")
-    token = store.create_session(user["id"])
-    return {"token": token, "user": user, "stats": store.user_stats(user["id"])}
+    token = await store.create_session(user["id"])
+    return {
+        "token": token,
+        "user": user,
+        "stats": await store.user_stats(user["id"]),
+    }
 
 
 @stars_router.post("/logout", dependencies=[Depends(ensure_db)])
-def stars_logout(
+async def stars_logout(
     x_stars_token: Optional[str] = Header(default=None, alias="X-Stars-Token"),
 ) -> Dict[str, Any]:
     if x_stars_token:
-        store.delete_session(x_stars_token)
+        await store.delete_session(x_stars_token)
     return {"ok": True}
 
 
 @stars_router.get("/me", dependencies=[Depends(ensure_db)])
-def stars_me(user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
-    return {"user": user, "stats": store.user_stats(user["id"])}
+async def stars_me(user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
+    return {"user": user, "stats": await store.user_stats(user["id"])}
 
 
 @stars_router.get("/membership", dependencies=[Depends(ensure_db)])
-def stars_membership(user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
-    return _membership_payload(user["id"])
+async def stars_membership(
+    user: Dict[str, Any] = Depends(require_user),
+) -> Dict[str, Any]:
+    return await _membership_payload(user["id"])
 
 
 @stars_router.post("/recharge", dependencies=[Depends(ensure_db)])
-def stars_recharge(
+async def stars_recharge(
     payload: RechargeIn, user: Dict[str, Any] = Depends(require_user)
 ) -> Dict[str, Any]:
     if payload.amount_cents not in RECHARGE_TIERS:
         raise HTTPException(
             status_code=422, detail="仅支持 1 元、5 元、20 元三档模拟充值。"
         )
-    stats = store.recharge(user["id"], payload.amount_cents)
+    stats = await store.recharge(user["id"], payload.amount_cents)
     return {
         "stats": stats,
         "price_cents": settings.stars_salon_price_cents,
@@ -237,7 +247,7 @@ def stars_recharge(
 
 
 @stars_router.get("/papers", dependencies=[Depends(ensure_db)])
-def stars_papers(
+async def stars_papers(
     q: str = "",
     field: str = "",
     sort: Literal["latest", "hot"] = "latest",
@@ -246,7 +256,7 @@ def stars_papers(
 ) -> Dict[str, Any]:
     if scope != "all" and user is None:
         raise HTTPException(status_code=401, detail="登录后才能查看个人文献库。")
-    papers = store.list_papers(
+    papers = await store.list_papers(
         q=q.strip(),
         field=field,
         sort=sort,
@@ -257,33 +267,33 @@ def stars_papers(
 
 
 @stars_router.post("/papers", dependencies=[Depends(ensure_db)])
-def stars_create_paper(
+async def stars_create_paper(
     payload: PaperIn, user: Dict[str, Any] = Depends(require_user)
 ) -> Dict[str, Any]:
-    return store.create_paper(user["id"], payload.model_dump())
+    return await store.create_paper(user["id"], payload.model_dump())
 
 
 @stars_router.get("/papers/{paper_id}", dependencies=[Depends(ensure_db)])
-def stars_paper(
+async def stars_paper(
     paper_id: int,
     user: Optional[Dict[str, Any]] = Depends(optional_user),
 ) -> Dict[str, Any]:
-    paper = store.get_paper(paper_id, user["id"] if user else None)
+    paper = await store.get_paper(paper_id, user["id"] if user else None)
     if paper is None:
         raise HTTPException(status_code=404, detail="本期目录中没有这篇论文。")
     return paper
 
 
 @stars_router.get("/papers/{paper_id}/discussion", dependencies=[Depends(ensure_db)])
-def stars_discussion(
+async def stars_discussion(
     paper_id: int,
     user: Optional[Dict[str, Any]] = Depends(optional_user),
 ) -> Dict[str, Any]:
-    if store.paper_context(paper_id) is None:
+    if await store.paper_context(paper_id) is None:
         raise HTTPException(status_code=404, detail="本期目录中没有这篇论文。")
-    stats = store.user_stats(user["id"]) if user else None
+    stats = await store.user_stats(user["id"]) if user else None
     return {
-        "messages": store.salon_messages(paper_id),
+        "messages": await store.salon_messages(paper_id),
         "price_cents": settings.stars_salon_price_cents,
         "balance_cents": stats["balance_cents"] if stats else None,
         "is_member": bool(stats["is_member"]) if stats else False,
@@ -300,7 +310,7 @@ async def stars_salon_stream(
 ) -> StreamingResponse:
     price = settings.stars_salon_price_cents
     try:
-        message, balance_after = store.reserve_salon_turn(
+        message, balance_after = await store.reserve_salon_turn(
             paper_id, user["id"], payload.message, price
         )
     except PaperNotFound:
@@ -331,23 +341,31 @@ async def stars_salon_stream(
         settled = False
         refunded = False
 
-        def refund_once() -> Optional[int]:
+        async def refund_once() -> Optional[int]:
             nonlocal refunded
             if refunded:
                 return None
             refunded = True
+            # shield 保证客户端断开（任务被取消）时退款仍会执行完
+            task = asyncio.create_task(
+                store.refund_salon_turn(paper_id, user["id"], price)
+            )
             try:
-                return store.refund_salon_turn(paper_id, user["id"], price)
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                return None
             except Exception:
                 logger.exception("stars salon refund failed")
                 return None
 
         try:
             async with salon.paper_lock(paper_id):
-                paper = store.paper_context(paper_id)
+                paper = await store.paper_context(paper_id)
                 if paper is None:
                     raise PaperNotFound(paper_id)
-                history = store.salon_context(paper_id, limit=salon.HISTORY_LIMIT)
+                history = await store.salon_context(
+                    paper_id, limit=salon.HISTORY_LIMIT
+                )
                 parts: List[str] = []
                 async for chunk in salon.stream_reply(
                     paper, history, payload.message, settings
@@ -357,7 +375,7 @@ async def stars_salon_stream(
                 reply_text = "".join(parts).strip()
                 if not reply_text:
                     raise RuntimeError("empty salon reply")
-                reply = store.add_salon_reply(paper_id, reply_text)
+                reply = await store.add_salon_reply(paper_id, reply_text)
                 settled = True
                 yield _sse(
                     "done", {"reply": reply, "balance_cents": balance_after}
@@ -366,7 +384,7 @@ async def stars_salon_stream(
             raise
         except Exception as exc:
             logger.warning("stars salon generation failed: %s", exc)
-            balance = refund_once()
+            balance = await refund_once()
             settled = True
             yield _sse(
                 "error",
@@ -377,7 +395,7 @@ async def stars_salon_stream(
             )
         finally:
             if not settled:
-                refund_once()
+                await refund_once()
 
     return StreamingResponse(
         events(),
@@ -387,23 +405,23 @@ async def stars_salon_stream(
 
 
 @stars_router.post("/papers/{paper_id}/favorite", dependencies=[Depends(ensure_db)])
-def stars_favorite(
+async def stars_favorite(
     paper_id: int, user: Dict[str, Any] = Depends(require_user)
 ) -> Dict[str, Any]:
-    result = store.toggle_favorite(paper_id, user["id"])
+    result = await store.toggle_favorite(paper_id, user["id"])
     if result is None:
         raise HTTPException(status_code=404, detail="本期目录中没有这篇论文。")
     return result
 
 
 @stars_router.post("/papers/{paper_id}/reviews", dependencies=[Depends(ensure_db)])
-def stars_review(
+async def stars_review(
     paper_id: int,
     payload: ReviewIn,
     user: Dict[str, Any] = Depends(require_user),
 ) -> Dict[str, Any]:
     try:
-        return store.add_review(
+        return await store.add_review(
             paper_id, user["id"], payload.verdict, payload.score, payload.content
         )
     except PaperNotFound:

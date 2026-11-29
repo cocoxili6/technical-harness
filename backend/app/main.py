@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from pydantic import BaseModel, Field
-from pymysql import MySQLError
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from . import memory_ops
 from .agent.analysis import PaperAnalyzer, PaperInput, demo_analysis
@@ -75,7 +75,7 @@ def get_memory_llm():
 @asynccontextmanager
 async def app_lifespan(_app: FastAPI):
     try:
-        init_stars()
+        await init_stars()
         if settings.supabase_db_url.get_secret_value():
             await initialize_checkpointer()
         yield
@@ -985,12 +985,13 @@ app.include_router(router)
 app.include_router(stars_router)
 
 
-@app.exception_handler(MySQLError)
-async def _stars_db_unavailable(_request: Request, exc: MySQLError) -> JSONResponse:
-    logger.warning("stars mysql error: %s", exc)
+@app.exception_handler(OperationalError)
+@app.exception_handler(InterfaceError)
+async def _stars_db_unavailable(_request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("stars database error: %s", exc)
     return JSONResponse(
         status_code=503,
-        content={"detail": "群星闪耀数据库暂不可用，请确认本地 MySQL 已启动。"},
+        content={"detail": "群星闪耀数据库暂不可用，请稍后再试。"},
     )
 
 

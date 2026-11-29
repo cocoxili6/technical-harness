@@ -1,18 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
 import secrets
-import threading
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-import pymysql
-from pymysql.cursors import DictCursor
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from ..config import Settings
+from ..db import create_session_factory
 
 logger = logging.getLogger("harness.stars")
 
@@ -28,119 +28,6 @@ FIELDS = [
 ]
 
 VERDICTS = ["建议录用", "小修后录用", "大修后重审", "建议拒稿", "看不明白"]
-
-SCHEMA = [
-    """
-    CREATE TABLE IF NOT EXISTS stars_users (
-        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-        username VARCHAR(32) NOT NULL,
-        nickname VARCHAR(40) NOT NULL,
-        affiliation VARCHAR(80) NOT NULL DEFAULT '',
-        password_hash VARCHAR(255) NOT NULL,
-        is_member TINYINT(1) NOT NULL DEFAULT 0,
-        balance_cents INT NOT NULL DEFAULT 0,
-        created_at DATETIME NOT NULL,
-        PRIMARY KEY (id),
-        UNIQUE KEY uniq_stars_username (username)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS stars_sessions (
-        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-        token_hash CHAR(64) NOT NULL,
-        user_id INT UNSIGNED NOT NULL,
-        created_at DATETIME NOT NULL,
-        expires_at DATETIME NOT NULL,
-        PRIMARY KEY (id),
-        UNIQUE KEY uniq_stars_token (token_hash),
-        KEY idx_stars_session_expiry (expires_at),
-        CONSTRAINT fk_stars_sessions_user FOREIGN KEY (user_id)
-            REFERENCES stars_users (id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS stars_papers (
-        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-        title VARCHAR(160) NOT NULL,
-        field VARCHAR(40) NOT NULL,
-        abstract TEXT NOT NULL,
-        keywords VARCHAR(200) NOT NULL DEFAULT '',
-        content MEDIUMTEXT NOT NULL,
-        author_id INT UNSIGNED NOT NULL,
-        view_count INT UNSIGNED NOT NULL DEFAULT 0,
-        created_at DATETIME NOT NULL,
-        PRIMARY KEY (id),
-        KEY idx_stars_papers_created (created_at),
-        KEY idx_stars_papers_author (author_id),
-        CONSTRAINT fk_stars_papers_author FOREIGN KEY (author_id)
-            REFERENCES stars_users (id)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS stars_reviews (
-        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-        paper_id INT UNSIGNED NOT NULL,
-        user_id INT UNSIGNED NOT NULL,
-        verdict VARCHAR(20) NOT NULL,
-        score TINYINT UNSIGNED NOT NULL,
-        content TEXT NOT NULL,
-        created_at DATETIME NOT NULL,
-        PRIMARY KEY (id),
-        UNIQUE KEY uniq_stars_review (paper_id, user_id),
-        CONSTRAINT fk_stars_reviews_paper FOREIGN KEY (paper_id)
-            REFERENCES stars_papers (id) ON DELETE CASCADE,
-        CONSTRAINT fk_stars_reviews_user FOREIGN KEY (user_id)
-            REFERENCES stars_users (id) ON DELETE CASCADE,
-        CONSTRAINT chk_stars_review_score CHECK (score BETWEEN 1 AND 5)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS stars_favorites (
-        user_id INT UNSIGNED NOT NULL,
-        paper_id INT UNSIGNED NOT NULL,
-        created_at DATETIME NOT NULL,
-        PRIMARY KEY (user_id, paper_id),
-        KEY idx_stars_favorites_paper (paper_id),
-        CONSTRAINT fk_stars_favorites_user FOREIGN KEY (user_id)
-            REFERENCES stars_users (id) ON DELETE CASCADE,
-        CONSTRAINT fk_stars_favorites_paper FOREIGN KEY (paper_id)
-            REFERENCES stars_papers (id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS stars_salon_messages (
-        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-        paper_id INT UNSIGNED NOT NULL,
-        user_id INT UNSIGNED NULL,
-        role VARCHAR(12) NOT NULL,
-        content TEXT NOT NULL,
-        created_at DATETIME NOT NULL,
-        PRIMARY KEY (id),
-        KEY idx_stars_salon_paper (paper_id, id),
-        CONSTRAINT fk_stars_salon_paper FOREIGN KEY (paper_id)
-            REFERENCES stars_papers (id) ON DELETE CASCADE,
-        CONSTRAINT fk_stars_salon_user FOREIGN KEY (user_id)
-            REFERENCES stars_users (id) ON DELETE SET NULL
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS stars_wallet_ledger (
-        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-        user_id INT UNSIGNED NOT NULL,
-        kind VARCHAR(12) NOT NULL,
-        amount_cents INT NOT NULL,
-        balance_after_cents INT NOT NULL,
-        paper_id INT UNSIGNED NULL,
-        created_at DATETIME NOT NULL,
-        PRIMARY KEY (id),
-        KEY idx_stars_ledger_user (user_id, id),
-        CONSTRAINT fk_stars_ledger_user FOREIGN KEY (user_id)
-            REFERENCES stars_users (id) ON DELETE CASCADE,
-        CONSTRAINT fk_stars_ledger_paper FOREIGN KEY (paper_id)
-            REFERENCES stars_papers (id) ON DELETE SET NULL
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """,
-]
 
 SEED_USERS = [
     ("seed_wang", "王二", "家里蹲大学 母亲学系"),
@@ -396,16 +283,16 @@ PAPER_COLUMNS = """
     (SELECT COUNT(*) FROM stars_reviews r WHERE r.paper_id = p.id) AS review_count,
     (SELECT ROUND(AVG(r.score), 1) FROM stars_reviews r WHERE r.paper_id = p.id) AS avg_score,
     EXISTS(
-        SELECT 1 FROM stars_favorites f WHERE f.paper_id = p.id AND f.user_id = %s
+        SELECT 1 FROM stars_favorites f WHERE f.paper_id = p.id AND f.user_id = :viewer_id
     ) AS favorited,
     EXISTS(
-        SELECT 1 FROM stars_reviews r WHERE r.paper_id = p.id AND r.user_id = %s
+        SELECT 1 FROM stars_reviews r WHERE r.paper_id = p.id AND r.user_id = :viewer_id
     ) AS reviewed
 """
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(timezone.utc)
 
 
 def _iso(value: datetime) -> str:
@@ -447,6 +334,11 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _like_pattern(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "%" + escaped + "%"
+
+
 class StarsError(Exception):
     pass
 
@@ -482,278 +374,285 @@ class InsufficientBalance(StarsError):
 class StarsStore:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._lock = threading.Lock()
+        self._lock = asyncio.Lock()
         self._ready = False
 
-    def _connect(self, autocommit: bool = True) -> pymysql.connections.Connection:
-        return pymysql.connect(
-            host=self.settings.mysql_host,
-            port=self.settings.mysql_port,
-            user=self.settings.mysql_user,
-            password=self.settings.mysql_password,
-            database=self.settings.mysql_database,
-            charset="utf8mb4",
-            cursorclass=DictCursor,
-            autocommit=autocommit,
-            ssl_disabled=not self.settings.mysql_ssl,
-            connect_timeout=4,
-            read_timeout=10,
-            write_timeout=10,
-        )
+    def _factory(self):
+        url = self.settings.supabase_db_url.get_secret_value()
+        if not url:
+            raise RuntimeError("SUPABASE_DB_URL is not configured")
+        _, factory = create_session_factory(url)
+        return factory
 
-    @contextmanager
-    def _connection(
-        self, autocommit: bool = True
-    ) -> Iterator[pymysql.connections.Connection]:
-        conn = self._connect(autocommit=autocommit)
-        try:
-            yield conn
-        finally:
-            conn.close()
-
-    def ensure_ready(self) -> None:
+    async def ensure_ready(self) -> None:
         if self._ready:
             return
-        with self._lock:
+        async with self._lock:
             if self._ready:
                 return
-            with self._connection() as conn:
-                with conn.cursor() as cur:
-                    for statement in SCHEMA:
-                        cur.execute(statement)
-                    self._ensure_column(
-                        cur, "stars_users", "is_member", "TINYINT(1) NOT NULL DEFAULT 0"
-                    )
-                    self._ensure_column(
-                        cur, "stars_users", "balance_cents", "INT NOT NULL DEFAULT 0"
-                    )
-                    self._seed(cur)
-                    self._seed_salon(cur)
+            async with self._factory()() as session:
+                async with session.begin():
+                    await self._seed(session)
+                    await self._seed_salon(session)
             self._ready = True
-            logger.info(
-                "stars journal ready on %s:%s/%s",
-                self.settings.mysql_host,
-                self.settings.mysql_port,
-                self.settings.mysql_database,
-            )
+            logger.info("stars journal ready on Supabase PostgreSQL")
 
-    def _seed(self, cur) -> None:
-        cur.execute("SELECT COUNT(*) AS n FROM stars_papers")
-        if cur.fetchone()["n"]:
+    async def _seed(self, session) -> None:
+        count = (
+            await session.execute(text("SELECT COUNT(*) FROM stars_papers"))
+        ).scalar_one()
+        if count:
             return
 
         now = _utcnow()
         user_ids: Dict[str, int] = {}
         for username, nickname, affiliation in SEED_USERS:
-            cur.execute(
-                "INSERT INTO stars_users"
-                " (username, nickname, affiliation, password_hash, created_at)"
-                " VALUES (%s, %s, %s, %s, %s)",
-                (username, nickname, affiliation, "!", now),
+            result = await session.execute(
+                text(
+                    "INSERT INTO stars_users"
+                    " (username, nickname, affiliation, password_hash, created_at)"
+                    " VALUES (:username, :nickname, :affiliation, '!', :created_at)"
+                    " RETURNING id"
+                ),
+                {
+                    "username": username,
+                    "nickname": nickname,
+                    "affiliation": affiliation,
+                    "created_at": now,
+                },
             )
-            user_ids[username] = int(cur.lastrowid)
+            user_ids[username] = int(result.scalar_one())
 
         paper_ids: List[int] = []
         for index, paper in enumerate(SEED_PAPERS):
             created = now - timedelta(days=len(SEED_PAPERS) - index, hours=index)
-            cur.execute(
-                "INSERT INTO stars_papers"
-                " (title, field, abstract, keywords, content, author_id, view_count, created_at)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                (
-                    paper["title"],
-                    paper["field"],
-                    paper["abstract"],
-                    paper["keywords"],
-                    paper["content"],
-                    user_ids[paper["author"]],
-                    paper["views"],
-                    created,
+            result = await session.execute(
+                text(
+                    "INSERT INTO stars_papers"
+                    " (title, field, abstract, keywords, content, author_id, view_count, created_at)"
+                    " VALUES (:title, :field, :abstract, :keywords, :content,"
+                    " :author_id, :view_count, :created_at)"
+                    " RETURNING id"
                 ),
+                {
+                    "title": paper["title"],
+                    "field": paper["field"],
+                    "abstract": paper["abstract"],
+                    "keywords": paper["keywords"],
+                    "content": paper["content"],
+                    "author_id": user_ids[paper["author"]],
+                    "view_count": paper["views"],
+                    "created_at": created,
+                },
             )
-            paper_ids.append(int(cur.lastrowid))
+            paper_ids.append(int(result.scalar_one()))
 
         for offset, (paper_index, reviewer, verdict, score, content) in enumerate(
             SEED_REVIEWS
         ):
-            cur.execute(
-                "INSERT INTO stars_reviews"
-                " (paper_id, user_id, verdict, score, content, created_at)"
-                " VALUES (%s, %s, %s, %s, %s, %s)",
-                (
-                    paper_ids[paper_index],
-                    user_ids[reviewer],
-                    verdict,
-                    score,
-                    content,
-                    now - timedelta(days=3, hours=offset),
+            await session.execute(
+                text(
+                    "INSERT INTO stars_reviews"
+                    " (paper_id, user_id, verdict, score, content, created_at)"
+                    " VALUES (:paper_id, :user_id, :verdict, :score, :content, :created_at)"
                 ),
+                {
+                    "paper_id": paper_ids[paper_index],
+                    "user_id": user_ids[reviewer],
+                    "verdict": verdict,
+                    "score": score,
+                    "content": content,
+                    "created_at": now - timedelta(days=3, hours=offset),
+                },
             )
 
         for username, paper_index in SEED_FAVORITES:
-            cur.execute(
-                "INSERT INTO stars_favorites (user_id, paper_id, created_at)"
-                " VALUES (%s, %s, %s)",
-                (user_ids[username], paper_ids[paper_index], now),
+            await session.execute(
+                text(
+                    "INSERT INTO stars_favorites (user_id, paper_id, created_at)"
+                    " VALUES (:user_id, :paper_id, :created_at)"
+                ),
+                {
+                    "user_id": user_ids[username],
+                    "paper_id": paper_ids[paper_index],
+                    "created_at": now,
+                },
             )
 
         logger.info("seeded stars journal with %s papers", len(paper_ids))
 
-    @staticmethod
-    def _ensure_column(cur, table: str, column: str, definition: str) -> None:
-        cur.execute(
-            "SELECT COUNT(*) AS n FROM information_schema.COLUMNS"
-            " WHERE TABLE_SCHEMA = DATABASE()"
-            " AND TABLE_NAME = %s AND COLUMN_NAME = %s",
-            (table, column),
-        )
-        if not cur.fetchone()["n"]:
-            cur.execute(
-                "ALTER TABLE {} ADD COLUMN {} {}".format(table, column, definition)
-            )
-
-    def _seed_salon(self, cur) -> None:
-        cur.execute("SELECT COUNT(*) AS n FROM stars_salon_messages")
-        if cur.fetchone()["n"]:
+    async def _seed_salon(self, session) -> None:
+        count = (
+            await session.execute(text("SELECT COUNT(*) FROM stars_salon_messages"))
+        ).scalar_one()
+        if count:
             return
-        cur.execute("SELECT id FROM stars_papers ORDER BY id ASC LIMIT 1")
-        paper = cur.fetchone()
+        paper = (
+            await session.execute(
+                text("SELECT id FROM stars_papers ORDER BY id ASC LIMIT 1")
+            )
+        ).first()
         if paper is None:
             return
-        cur.execute(
-            "SELECT id FROM stars_users WHERE username = %s", ("seed_reviewer_b",)
-        )
-        reviewer = cur.fetchone()
+        reviewer = (
+            await session.execute(
+                text("SELECT id FROM stars_users WHERE username = :username"),
+                {"username": "seed_reviewer_b"},
+            )
+        ).first()
         if reviewer is None:
             return
         now = _utcnow()
-        cur.execute(
-            "INSERT INTO stars_salon_messages"
-            " (paper_id, user_id, role, content, created_at)"
-            " VALUES (%s, %s, 'user', %s, %s)",
-            (
-                paper["id"],
-                reviewer["id"],
-                "样本量仅为一位母亲，是否会影响结论的普遍性？作者是否考虑过增加对照样本？",
-                now - timedelta(minutes=6),
+        await session.execute(
+            text(
+                "INSERT INTO stars_salon_messages"
+                " (paper_id, user_id, role, content, created_at)"
+                " VALUES (:paper_id, :user_id, 'user', :content, :created_at)"
             ),
+            {
+                "paper_id": int(paper[0]),
+                "user_id": int(reviewer[0]),
+                "content": "样本量仅为一位母亲，是否会影响结论的普遍性？作者是否考虑过增加对照样本？",
+                "created_at": now - timedelta(minutes=6),
+            },
         )
-        cur.execute(
-            "INSERT INTO stars_salon_messages"
-            " (paper_id, user_id, role, content, created_at)"
-            " VALUES (%s, NULL, 'assistant', %s, %s)",
-            (
-                paper["id"],
-                (
+        await session.execute(
+            text(
+                "INSERT INTO stars_salon_messages"
+                " (paper_id, user_id, role, content, created_at)"
+                " VALUES (:paper_id, NULL, 'assistant', :content, :created_at)"
+            ),
+            {
+                "paper_id": int(paper[0]),
+                "content": (
                     "感谢提问。本文采用参与式观察（n=1）构建了一个高度不可复制的家庭样本，"
                     "其内部效度尚可，外部效度则取决于读者家中是否有母亲。建议作者在讨论部分"
                     "明确样本边界，并补充父亲作为对照条件；若条件允许，可增加一位邻居阿姨作为"
                     "独立验证。总体而言，选题的显然性并不构成缺陷，但结论的可推广范围可能仅限"
                     "于本文作者的家庭。建议小修后重审。"
                 ),
-                now - timedelta(minutes=5),
-            ),
+                "created_at": now - timedelta(minutes=5),
+            },
         )
         logger.info("seeded stars salon example thread")
 
-    def register(
+    async def register(
         self, username: str, password: str, nickname: str, affiliation: str
     ) -> Dict[str, Any]:
-        self.ensure_ready()
+        await self.ensure_ready()
+        password_hash = await asyncio.to_thread(hash_password, password)
         try:
-            with self._connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO stars_users"
-                        " (username, nickname, affiliation, password_hash, created_at)"
-                        " VALUES (%s, %s, %s, %s, %s)",
-                        (
-                            username,
-                            nickname,
-                            affiliation,
-                            hash_password(password),
-                            _utcnow(),
+            async with self._factory()() as session:
+                async with session.begin():
+                    result = await session.execute(
+                        text(
+                            "INSERT INTO stars_users"
+                            " (username, nickname, affiliation, password_hash, created_at)"
+                            " VALUES (:username, :nickname, :affiliation,"
+                            " :password_hash, :created_at)"
+                            " RETURNING id, username, nickname, affiliation"
                         ),
+                        {
+                            "username": username,
+                            "nickname": nickname,
+                            "affiliation": affiliation,
+                            "password_hash": password_hash,
+                            "created_at": _utcnow(),
+                        },
                     )
-                    user_id = int(cur.lastrowid)
-                    cur.execute(
-                        "SELECT id, username, nickname, affiliation"
-                        " FROM stars_users WHERE id = %s",
-                        (user_id,),
-                    )
-                    row = cur.fetchone()
-        except pymysql.err.IntegrityError as exc:
+                    row = result.mappings().one()
+        except IntegrityError as exc:
             raise UsernameTaken(username) from exc
         return self._public_user(row)
 
-    def authenticate(self, username: str, password: str) -> Optional[Dict[str, Any]]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, username, nickname, affiliation, password_hash"
-                    " FROM stars_users WHERE username = %s",
-                    (username,),
+    async def authenticate(
+        self, username: str, password: str
+    ) -> Optional[Dict[str, Any]]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT id, username, nickname, affiliation, password_hash"
+                        " FROM stars_users WHERE username = :username"
+                    ),
+                    {"username": username},
                 )
-                row = cur.fetchone()
-        if not row or not verify_password(row["password_hash"], password):
+            ).mappings().first()
+        if not row or not await asyncio.to_thread(
+            verify_password, row["password_hash"], password
+        ):
             return None
         return self._public_user(row)
 
-    def create_session(self, user_id: int) -> str:
-        self.ensure_ready()
+    async def create_session(self, user_id: int) -> str:
+        await self.ensure_ready()
         token = secrets.token_urlsafe(32)
         expires_at = _utcnow() + timedelta(days=self.settings.stars_session_days)
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO stars_sessions"
-                    " (token_hash, user_id, created_at, expires_at)"
-                    " VALUES (%s, %s, %s, %s)",
-                    (_hash_token(token), user_id, _utcnow(), expires_at),
+        async with self._factory()() as session:
+            async with session.begin():
+                await session.execute(
+                    text(
+                        "INSERT INTO stars_sessions"
+                        " (token_hash, user_id, created_at, expires_at)"
+                        " VALUES (:token_hash, :user_id, :created_at, :expires_at)"
+                    ),
+                    {
+                        "token_hash": _hash_token(token),
+                        "user_id": user_id,
+                        "created_at": _utcnow(),
+                        "expires_at": expires_at,
+                    },
                 )
         return token
 
-    def user_for_token(self, token: str) -> Optional[Dict[str, Any]]:
-        self.ensure_ready()
+    async def user_for_token(self, token: str) -> Optional[Dict[str, Any]]:
+        await self.ensure_ready()
         if not token:
             return None
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT u.id, u.username, u.nickname, u.affiliation"
-                    " FROM stars_sessions s"
-                    " JOIN stars_users u ON u.id = s.user_id"
-                    " WHERE s.token_hash = %s AND s.expires_at > UTC_TIMESTAMP()",
-                    (_hash_token(token),),
+        async with self._factory()() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT u.id, u.username, u.nickname, u.affiliation"
+                        " FROM stars_sessions s"
+                        " JOIN stars_users u ON u.id = s.user_id"
+                        " WHERE s.token_hash = :token_hash AND s.expires_at > now()"
+                    ),
+                    {"token_hash": _hash_token(token)},
                 )
-                row = cur.fetchone()
+            ).mappings().first()
         return self._public_user(row) if row else None
 
-    def delete_session(self, token: str) -> None:
+    async def delete_session(self, token: str) -> None:
         if not token:
             return
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM stars_sessions WHERE token_hash = %s",
-                    (_hash_token(token),),
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            async with session.begin():
+                await session.execute(
+                    text("DELETE FROM stars_sessions WHERE token_hash = :token_hash"),
+                    {"token_hash": _hash_token(token)},
                 )
 
-    def user_stats(self, user_id: int) -> Dict[str, Any]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT u.is_member, u.balance_cents,"
-                    " (SELECT COUNT(*) FROM stars_favorites WHERE user_id = %s) AS favorites,"
-                    " (SELECT COUNT(*) FROM stars_papers WHERE author_id = %s) AS submissions,"
-                    " (SELECT COUNT(*) FROM stars_reviews WHERE user_id = %s) AS reviews"
-                    " FROM stars_users u WHERE u.id = %s",
-                    (user_id, user_id, user_id, user_id),
+    async def user_stats(self, user_id: int) -> Dict[str, Any]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT u.is_member, u.balance_cents,"
+                        " (SELECT COUNT(*) FROM stars_favorites WHERE user_id = :uid)"
+                        " AS favorites,"
+                        " (SELECT COUNT(*) FROM stars_papers WHERE author_id = :uid)"
+                        " AS submissions,"
+                        " (SELECT COUNT(*) FROM stars_reviews WHERE user_id = :uid)"
+                        " AS reviews"
+                        " FROM stars_users u WHERE u.id = :uid"
+                    ),
+                    {"uid": user_id},
                 )
-                row = cur.fetchone()
+            ).mappings().first()
         if row is None:
             raise UserNotFound(user_id)
         return {
@@ -764,164 +663,216 @@ class StarsStore:
             "balance_cents": int(row["balance_cents"]),
         }
 
-    def recharge(self, user_id: int, amount_cents: int) -> Dict[str, Any]:
-        self.ensure_ready()
-        with self._connection(autocommit=False) as conn:
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "UPDATE stars_users"
-                        " SET balance_cents = balance_cents + %s, is_member = 1"
-                        " WHERE id = %s",
-                        (amount_cents, user_id),
+    async def recharge(self, user_id: int, amount_cents: int) -> Dict[str, Any]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            async with session.begin():
+                row = (
+                    await session.execute(
+                        text(
+                            "UPDATE stars_users"
+                            " SET balance_cents = balance_cents + :amount, is_member = true"
+                            " WHERE id = :uid RETURNING balance_cents"
+                        ),
+                        {"amount": amount_cents, "uid": user_id},
                     )
-                    if cur.rowcount != 1:
-                        raise UserNotFound(user_id)
-                    cur.execute(
-                        "SELECT balance_cents FROM stars_users WHERE id = %s",
-                        (user_id,),
-                    )
-                    balance_after = int(cur.fetchone()["balance_cents"])
-                    cur.execute(
+                ).first()
+                if row is None:
+                    raise UserNotFound(user_id)
+                balance_after = int(row[0])
+                await session.execute(
+                    text(
                         "INSERT INTO stars_wallet_ledger"
                         " (user_id, kind, amount_cents, balance_after_cents, paper_id, created_at)"
-                        " VALUES (%s, 'recharge', %s, %s, NULL, %s)",
-                        (user_id, amount_cents, balance_after, _utcnow()),
-                    )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-        return self.user_stats(user_id)
+                        " VALUES (:uid, 'recharge', :amount, :balance_after, NULL, :created_at)"
+                    ),
+                    {
+                        "uid": user_id,
+                        "amount": amount_cents,
+                        "balance_after": balance_after,
+                        "created_at": _utcnow(),
+                    },
+                )
+        return await self.user_stats(user_id)
 
-    def reserve_salon_turn(
+    async def reserve_salon_turn(
         self, paper_id: int, user_id: int, content: str, price_cents: int
     ) -> Tuple[Dict[str, Any], int]:
-        self.ensure_ready()
-        with self._connection(autocommit=False) as conn:
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT id FROM stars_papers WHERE id = %s", (paper_id,)
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            async with session.begin():
+                paper = (
+                    await session.execute(
+                        text("SELECT id FROM stars_papers WHERE id = :pid"),
+                        {"pid": paper_id},
                     )
-                    if cur.fetchone() is None:
-                        raise PaperNotFound(paper_id)
-                    cur.execute(
-                        "UPDATE stars_users SET balance_cents = balance_cents - %s"
-                        " WHERE id = %s AND is_member = 1 AND balance_cents >= %s",
-                        (price_cents, user_id, price_cents),
+                ).first()
+                if paper is None:
+                    raise PaperNotFound(paper_id)
+                updated = (
+                    await session.execute(
+                        text(
+                            "UPDATE stars_users"
+                            " SET balance_cents = balance_cents - :price"
+                            " WHERE id = :uid AND is_member"
+                            " AND balance_cents >= :price"
+                            " RETURNING balance_cents"
+                        ),
+                        {"price": price_cents, "uid": user_id},
                     )
-                    if cur.rowcount != 1:
-                        cur.execute(
-                            "SELECT is_member, balance_cents FROM stars_users"
-                            " WHERE id = %s",
-                            (user_id,),
+                ).first()
+                if updated is None:
+                    row = (
+                        await session.execute(
+                            text(
+                                "SELECT is_member, balance_cents FROM stars_users"
+                                " WHERE id = :uid"
+                            ),
+                            {"uid": user_id},
                         )
-                        row = cur.fetchone()
-                        if row is None:
-                            raise UserNotFound(user_id)
-                        if not row["is_member"]:
-                            raise NotMember(user_id)
-                        raise InsufficientBalance(user_id)
-                    cur.execute(
-                        "SELECT balance_cents FROM stars_users WHERE id = %s",
-                        (user_id,),
-                    )
-                    balance_after = int(cur.fetchone()["balance_cents"])
-                    now = _utcnow()
-                    cur.execute(
-                        "INSERT INTO stars_salon_messages"
-                        " (paper_id, user_id, role, content, created_at)"
-                        " VALUES (%s, %s, 'user', %s, %s)",
-                        (paper_id, user_id, content, now),
-                    )
-                    message_id = int(cur.lastrowid)
-                    cur.execute(
+                    ).mappings().first()
+                    if row is None:
+                        raise UserNotFound(user_id)
+                    if not row["is_member"]:
+                        raise NotMember(user_id)
+                    raise InsufficientBalance(user_id)
+                balance_after = int(updated[0])
+                now = _utcnow()
+                message_id = int(
+                    (
+                        await session.execute(
+                            text(
+                                "INSERT INTO stars_salon_messages"
+                                " (paper_id, user_id, role, content, created_at)"
+                                " VALUES (:pid, :uid, 'user', :content, :created_at)"
+                                " RETURNING id"
+                            ),
+                            {
+                                "pid": paper_id,
+                                "uid": user_id,
+                                "content": content,
+                                "created_at": now,
+                            },
+                        )
+                    ).scalar_one()
+                )
+                await session.execute(
+                    text(
                         "INSERT INTO stars_wallet_ledger"
                         " (user_id, kind, amount_cents, balance_after_cents, paper_id, created_at)"
-                        " VALUES (%s, 'spend', %s, %s, %s, %s)",
-                        (user_id, price_cents, balance_after, paper_id, now),
+                        " VALUES (:uid, 'spend', :price, :balance_after, :pid, :created_at)"
+                    ),
+                    {
+                        "uid": user_id,
+                        "price": price_cents,
+                        "balance_after": balance_after,
+                        "pid": paper_id,
+                        "created_at": now,
+                    },
+                )
+                message_row = (
+                    await session.execute(
+                        text(SALON_SELECT + " WHERE m.id = :mid"),
+                        {"mid": message_id},
                     )
-                    cur.execute(
-                        SALON_SELECT + " WHERE m.id = %s", (message_id,)
-                    )
-                    message_row = cur.fetchone()
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+                ).mappings().one()
         return self._salon_message(message_row), balance_after
 
-    def refund_salon_turn(
+    async def refund_salon_turn(
         self, paper_id: int, user_id: int, price_cents: int
     ) -> int:
-        self.ensure_ready()
-        with self._connection(autocommit=False) as conn:
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "UPDATE stars_users SET balance_cents = balance_cents + %s"
-                        " WHERE id = %s",
-                        (price_cents, user_id),
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            async with session.begin():
+                row = (
+                    await session.execute(
+                        text(
+                            "UPDATE stars_users SET balance_cents = balance_cents + :price"
+                            " WHERE id = :uid RETURNING balance_cents"
+                        ),
+                        {"price": price_cents, "uid": user_id},
                     )
-                    if cur.rowcount != 1:
-                        raise UserNotFound(user_id)
-                    cur.execute(
-                        "SELECT balance_cents FROM stars_users WHERE id = %s",
-                        (user_id,),
-                    )
-                    balance_after = int(cur.fetchone()["balance_cents"])
-                    cur.execute(
+                ).first()
+                if row is None:
+                    raise UserNotFound(user_id)
+                balance_after = int(row[0])
+                await session.execute(
+                    text(
                         "INSERT INTO stars_wallet_ledger"
                         " (user_id, kind, amount_cents, balance_after_cents, paper_id, created_at)"
-                        " VALUES (%s, 'refund', %s, %s, %s, %s)",
-                        (user_id, price_cents, balance_after, paper_id, _utcnow()),
-                    )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+                        " VALUES (:uid, 'refund', :price, :balance_after, :pid, :created_at)"
+                    ),
+                    {
+                        "uid": user_id,
+                        "price": price_cents,
+                        "balance_after": balance_after,
+                        "pid": paper_id,
+                        "created_at": _utcnow(),
+                    },
+                )
         return balance_after
 
-    def add_salon_reply(self, paper_id: int, content: str) -> Dict[str, Any]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO stars_salon_messages"
-                    " (paper_id, user_id, role, content, created_at)"
-                    " VALUES (%s, NULL, 'assistant', %s, %s)",
-                    (paper_id, content, _utcnow()),
+    async def add_salon_reply(self, paper_id: int, content: str) -> Dict[str, Any]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            async with session.begin():
+                message_id = int(
+                    (
+                        await session.execute(
+                            text(
+                                "INSERT INTO stars_salon_messages"
+                                " (paper_id, user_id, role, content, created_at)"
+                                " VALUES (:pid, NULL, 'assistant', :content, :created_at)"
+                                " RETURNING id"
+                            ),
+                            {
+                                "pid": paper_id,
+                                "content": content,
+                                "created_at": _utcnow(),
+                            },
+                        )
+                    ).scalar_one()
                 )
-                message_id = int(cur.lastrowid)
-                cur.execute(SALON_SELECT + " WHERE m.id = %s", (message_id,))
-                row = cur.fetchone()
+                row = (
+                    await session.execute(
+                        text(SALON_SELECT + " WHERE m.id = :mid"),
+                        {"mid": message_id},
+                    )
+                ).mappings().one()
         return self._salon_message(row)
 
-    def salon_messages(self, paper_id: int, limit: int = 300) -> List[Dict[str, Any]]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    SALON_SELECT
-                    + " WHERE m.paper_id = %s ORDER BY m.id ASC LIMIT %s",
-                    (paper_id, limit),
+    async def salon_messages(
+        self, paper_id: int, limit: int = 300
+    ) -> List[Dict[str, Any]]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        SALON_SELECT
+                        + " WHERE m.paper_id = :pid ORDER BY m.id ASC LIMIT :limit"
+                    ),
+                    {"pid": paper_id, "limit": limit},
                 )
-                rows = cur.fetchall()
+            ).mappings().all()
         return [self._salon_message(row) for row in rows]
 
-    def salon_context(self, paper_id: int, limit: int = 24) -> List[Dict[str, Any]]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT m.role, m.content, u.nickname, u.affiliation"
-                    " FROM stars_salon_messages m"
-                    " LEFT JOIN stars_users u ON u.id = m.user_id"
-                    " WHERE m.paper_id = %s ORDER BY m.id DESC LIMIT %s",
-                    (paper_id, limit),
+    async def salon_context(
+        self, paper_id: int, limit: int = 24
+    ) -> List[Dict[str, Any]]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT m.role, m.content, u.nickname, u.affiliation"
+                        " FROM stars_salon_messages m"
+                        " LEFT JOIN stars_users u ON u.id = m.user_id"
+                        " WHERE m.paper_id = :pid ORDER BY m.id DESC LIMIT :limit"
+                    ),
+                    {"pid": paper_id, "limit": limit},
                 )
-                rows = list(reversed(cur.fetchall()))
+            ).mappings().all()
         return [
             {
                 "role": row["role"],
@@ -929,35 +880,39 @@ class StarsStore:
                 "nickname": row["nickname"] or "",
                 "affiliation": row["affiliation"] or "",
             }
-            for row in rows
+            for row in reversed(rows)
         ]
 
-    def paper_context(self, paper_id: int) -> Optional[Dict[str, Any]]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT p.title, p.field, p.abstract, p.keywords, p.content,"
-                    " u.nickname, u.affiliation"
-                    " FROM stars_papers p JOIN stars_users u ON u.id = p.author_id"
-                    " WHERE p.id = %s",
-                    (paper_id,),
+    async def paper_context(self, paper_id: int) -> Optional[Dict[str, Any]]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT p.title, p.field, p.abstract, p.keywords, p.content,"
+                        " u.nickname, u.affiliation"
+                        " FROM stars_papers p JOIN stars_users u ON u.id = p.author_id"
+                        " WHERE p.id = :pid"
+                    ),
+                    {"pid": paper_id},
                 )
-                row = cur.fetchone()
+            ).mappings().first()
         return dict(row) if row else None
 
-    def overview(self) -> Dict[str, Any]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT"
-                    " (SELECT COUNT(*) FROM stars_papers) AS papers,"
-                    " (SELECT COUNT(*) FROM stars_users) AS scholars,"
-                    " (SELECT COUNT(*) FROM stars_reviews) AS reviews,"
-                    " (SELECT COUNT(*) FROM stars_favorites) AS favorites"
+    async def overview(self) -> Dict[str, Any]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT"
+                        " (SELECT COUNT(*) FROM stars_papers) AS papers,"
+                        " (SELECT COUNT(*) FROM stars_users) AS scholars,"
+                        " (SELECT COUNT(*) FROM stars_reviews) AS reviews,"
+                        " (SELECT COUNT(*) FROM stars_favorites) AS favorites"
+                    )
                 )
-                row = cur.fetchone()
+            ).mappings().one()
         return {
             "papers": int(row["papers"]),
             "scholars": int(row["scholars"]),
@@ -966,7 +921,7 @@ class StarsStore:
             "founded": "2026",
         }
 
-    def list_papers(
+    async def list_papers(
         self,
         q: str = "",
         field: str = "",
@@ -974,32 +929,41 @@ class StarsStore:
         scope: str = "all",
         user_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        self.ensure_ready()
+        await self.ensure_ready()
         uid = user_id or 0
-        params: List[Any] = [uid, uid]
+        params: Dict[str, Any] = {"viewer_id": uid}
         joins = ""
         where: List[str] = []
 
         if scope == "favorites":
-            joins = " JOIN stars_favorites own ON own.paper_id = p.id AND own.user_id = %s"
-            params.append(uid)
+            joins = (
+                " JOIN stars_favorites own"
+                " ON own.paper_id = p.id AND own.user_id = :own_user"
+            )
+            params["own_user"] = uid
         elif scope == "mine":
-            where.append("p.author_id = %s")
-            params.append(uid)
+            where.append("p.author_id = :author_id")
+            params["author_id"] = uid
 
         if q:
-            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            where.append("(p.title LIKE %s OR p.abstract LIKE %s OR p.keywords LIKE %s)")
-            params.extend([like, like, like])
+            where.append(
+                "(p.title ILIKE :q OR p.abstract ILIKE :q OR p.keywords ILIKE :q)"
+            )
+            params["q"] = _like_pattern(q)
         if field:
-            where.append("p.field = %s")
-            params.append(field)
+            where.append("p.field = :field")
+            params["field"] = field
 
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         if sort == "hot":
+            # Postgres 的 ORDER BY 只允许单独引用输出列，
+            # 参与表达式时需重复计数子查询
             order = (
-                " ORDER BY (favorite_count * 3 + review_count * 2 + p.view_count)"
-                " DESC, p.id DESC"
+                " ORDER BY ("
+                " (SELECT COUNT(*) FROM stars_favorites f WHERE f.paper_id = p.id) * 3"
+                " + (SELECT COUNT(*) FROM stars_reviews r WHERE r.paper_id = p.id) * 2"
+                " + p.view_count"
+                ") DESC, p.id DESC"
             )
         else:
             order = " ORDER BY p.created_at DESC, p.id DESC"
@@ -1009,105 +973,141 @@ class StarsStore:
             + " FROM stars_papers p JOIN stars_users u ON u.id = p.author_id"
             + joins + clause + order + " LIMIT 200"
         )
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql, params)
-                rows = cur.fetchall()
+        async with self._factory()() as session:
+            rows = (await session.execute(text(sql), params)).mappings().all()
         return [self._summary(row) for row in rows]
 
-    def get_paper(
+    async def get_paper(
         self,
         paper_id: int,
         user_id: Optional[int] = None,
         count_view: bool = True,
     ) -> Optional[Dict[str, Any]]:
-        self.ensure_ready()
+        await self.ensure_ready()
         uid = user_id or 0
-        with self._connection() as conn:
-            with conn.cursor() as cur:
+        async with self._factory()() as session:
+            async with session.begin():
                 if count_view:
-                    cur.execute(
-                        "UPDATE stars_papers SET view_count = view_count + 1"
-                        " WHERE id = %s",
-                        (paper_id,),
+                    await session.execute(
+                        text(
+                            "UPDATE stars_papers SET view_count = view_count + 1"
+                            " WHERE id = :pid"
+                        ),
+                        {"pid": paper_id},
                     )
-                cur.execute(
-                    "SELECT " + PAPER_COLUMNS + ", p.content"
-                    " FROM stars_papers p JOIN stars_users u ON u.id = p.author_id"
-                    " WHERE p.id = %s",
-                    [uid, uid, paper_id],
-                )
-                row = cur.fetchone()
+                row = (
+                    await session.execute(
+                        text(
+                            "SELECT " + PAPER_COLUMNS + ", p.content"
+                            " FROM stars_papers p JOIN stars_users u ON u.id = p.author_id"
+                            " WHERE p.id = :pid"
+                        ),
+                        {"viewer_id": uid, "pid": paper_id},
+                    )
+                ).mappings().first()
                 if row is None:
                     return None
-                cur.execute(
-                    "SELECT r.id, r.verdict, r.score, r.content, r.created_at,"
-                    " u.nickname, u.affiliation"
-                    " FROM stars_reviews r JOIN stars_users u ON u.id = r.user_id"
-                    " WHERE r.paper_id = %s ORDER BY r.id ASC",
-                    (paper_id,),
-                )
-                reviews = [self._review(review) for review in cur.fetchall()]
+                reviews = (
+                    await session.execute(
+                        text(
+                            "SELECT r.id, r.verdict, r.score, r.content, r.created_at,"
+                            " u.nickname, u.affiliation"
+                            " FROM stars_reviews r JOIN stars_users u ON u.id = r.user_id"
+                            " WHERE r.paper_id = :pid ORDER BY r.id ASC"
+                        ),
+                        {"pid": paper_id},
+                    )
+                ).mappings().all()
         paper = self._summary(row)
         paper["content"] = row["content"]
-        paper["reviews"] = reviews
+        paper["reviews"] = [self._review(review) for review in reviews]
         return paper
 
-    def create_paper(self, user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO stars_papers"
-                    " (title, field, abstract, keywords, content, author_id, view_count, created_at)"
-                    " VALUES (%s, %s, %s, %s, %s, %s, 0, %s)",
+    async def create_paper(
+        self, user_id: int, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            async with session.begin():
+                paper_id = int(
                     (
-                        payload["title"],
-                        payload["field"],
-                        payload["abstract"],
-                        payload["keywords"],
-                        payload["content"],
-                        user_id,
-                        _utcnow(),
-                    ),
+                        await session.execute(
+                            text(
+                                "INSERT INTO stars_papers"
+                                " (title, field, abstract, keywords, content,"
+                                " author_id, view_count, created_at)"
+                                " VALUES (:title, :field, :abstract, :keywords,"
+                                " :content, :author_id, 0, :created_at)"
+                                " RETURNING id"
+                            ),
+                            {
+                                "title": payload["title"],
+                                "field": payload["field"],
+                                "abstract": payload["abstract"],
+                                "keywords": payload["keywords"],
+                                "content": payload["content"],
+                                "author_id": user_id,
+                                "created_at": _utcnow(),
+                            },
+                        )
+                    ).scalar_one()
                 )
-                paper_id = int(cur.lastrowid)
-        paper = self.get_paper(paper_id, user_id, count_view=False)
+        paper = await self.get_paper(paper_id, user_id, count_view=False)
         if paper is None:
             raise PaperNotFound(paper_id)
         return paper
 
-    def toggle_favorite(self, paper_id: int, user_id: int) -> Optional[Dict[str, Any]]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id FROM stars_papers WHERE id = %s", (paper_id,))
-                if cur.fetchone() is None:
+    async def toggle_favorite(
+        self, paper_id: int, user_id: int
+    ) -> Optional[Dict[str, Any]]:
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            async with session.begin():
+                paper = (
+                    await session.execute(
+                        text("SELECT id FROM stars_papers WHERE id = :pid"),
+                        {"pid": paper_id},
+                    )
+                ).first()
+                if paper is None:
                     return None
-                cur.execute(
-                    "SELECT 1 FROM stars_favorites WHERE user_id = %s AND paper_id = %s",
-                    (user_id, paper_id),
-                )
-                favorited = cur.fetchone() is None
+                existing = (
+                    await session.execute(
+                        text(
+                            "SELECT 1 FROM stars_favorites"
+                            " WHERE user_id = :uid AND paper_id = :pid"
+                        ),
+                        {"uid": user_id, "pid": paper_id},
+                    )
+                ).first()
+                favorited = existing is None
                 if favorited:
-                    cur.execute(
-                        "INSERT INTO stars_favorites (user_id, paper_id, created_at)"
-                        " VALUES (%s, %s, %s)",
-                        (user_id, paper_id, _utcnow()),
+                    await session.execute(
+                        text(
+                            "INSERT INTO stars_favorites (user_id, paper_id, created_at)"
+                            " VALUES (:uid, :pid, :created_at)"
+                        ),
+                        {"uid": user_id, "pid": paper_id, "created_at": _utcnow()},
                     )
                 else:
-                    cur.execute(
-                        "DELETE FROM stars_favorites WHERE user_id = %s AND paper_id = %s",
-                        (user_id, paper_id),
+                    await session.execute(
+                        text(
+                            "DELETE FROM stars_favorites"
+                            " WHERE user_id = :uid AND paper_id = :pid"
+                        ),
+                        {"uid": user_id, "pid": paper_id},
                     )
-                cur.execute(
-                    "SELECT COUNT(*) AS n FROM stars_favorites WHERE paper_id = %s",
-                    (paper_id,),
-                )
-                count = int(cur.fetchone()["n"])
-        return {"favorited": favorited, "favorites": count}
+                count = (
+                    await session.execute(
+                        text(
+                            "SELECT COUNT(*) FROM stars_favorites WHERE paper_id = :pid"
+                        ),
+                        {"pid": paper_id},
+                    )
+                ).scalar_one()
+        return {"favorited": favorited, "favorites": int(count)}
 
-    def add_review(
+    async def add_review(
         self,
         paper_id: int,
         user_id: int,
@@ -1115,27 +1115,38 @@ class StarsStore:
         score: int,
         content: str,
     ) -> Dict[str, Any]:
-        self.ensure_ready()
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT author_id FROM stars_papers WHERE id = %s", (paper_id,)
-                )
-                paper_row = cur.fetchone()
-                if paper_row is None:
-                    raise PaperNotFound(paper_id)
-                if int(paper_row["author_id"]) == user_id:
-                    raise SelfReview(paper_id)
-                try:
-                    cur.execute(
-                        "INSERT INTO stars_reviews"
-                        " (paper_id, user_id, verdict, score, content, created_at)"
-                        " VALUES (%s, %s, %s, %s, %s, %s)",
-                        (paper_id, user_id, verdict, score, content, _utcnow()),
+        await self.ensure_ready()
+        async with self._factory()() as session:
+            try:
+                async with session.begin():
+                    paper_row = (
+                        await session.execute(
+                            text("SELECT author_id FROM stars_papers WHERE id = :pid"),
+                            {"pid": paper_id},
+                        )
+                    ).mappings().first()
+                    if paper_row is None:
+                        raise PaperNotFound(paper_id)
+                    if int(paper_row["author_id"]) == user_id:
+                        raise SelfReview(paper_id)
+                    await session.execute(
+                        text(
+                            "INSERT INTO stars_reviews"
+                            " (paper_id, user_id, verdict, score, content, created_at)"
+                            " VALUES (:pid, :uid, :verdict, :score, :content, :created_at)"
+                        ),
+                        {
+                            "pid": paper_id,
+                            "uid": user_id,
+                            "verdict": verdict,
+                            "score": score,
+                            "content": content,
+                            "created_at": _utcnow(),
+                        },
                     )
-                except pymysql.err.IntegrityError as exc:
-                    raise AlreadyReviewed(paper_id) from exc
-        paper = self.get_paper(paper_id, user_id, count_view=False)
+            except IntegrityError as exc:
+                raise AlreadyReviewed(paper_id) from exc
+        paper = await self.get_paper(paper_id, user_id, count_view=False)
         if paper is None:
             raise PaperNotFound(paper_id)
         return paper
