@@ -261,8 +261,7 @@ async function reconnect(): Promise<void> {
     if (!stillExists) {
       activeThreadId.value = null;
       localStorage.removeItem(ACTIVE_KEY);
-      loadError.value =
-        "后端已重启，之前的会话记忆已清除。继续提问会开启新的会话。";
+      loadError.value = "该会话已不存在，继续提问会开启新的会话。";
     }
   } else if (messages.value.length === 0) {
     await restoreThread();
@@ -639,6 +638,7 @@ onBeforeUnmount(() => {
 
   <MemoryPanel
     v-if="view === 'chat' && memoriesOpen"
+    :llm-configured="health?.llm_configured ?? false"
     @close="memoriesOpen = false"
     @changed="memoryStats = $event"
   />

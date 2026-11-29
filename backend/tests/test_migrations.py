@@ -1,7 +1,9 @@
 from pathlib import Path
 
 
-MIGRATION = Path(__file__).parents[1] / "migrations" / "0001_user_data.sql"
+MIGRATIONS = Path(__file__).parents[1] / "migrations"
+MIGRATION = MIGRATIONS / "0001_user_data.sql"
+MEMORY_GRAPH_MIGRATION = MIGRATIONS / "0002_memory_graph.sql"
 OWNED_TABLES = (
     "threads",
     "messages",
@@ -9,6 +11,12 @@ OWNED_TABLES = (
     "paper_catalog",
     "tool_runs",
     "context_summaries",
+)
+MEMORY_GRAPH_TABLES = (
+    "memory_topics",
+    "memory_links",
+    "memory_text_tombstones",
+    "memory_topic_tombstones",
 )
 
 
@@ -28,3 +36,16 @@ def test_child_rows_are_composite_scoped_to_their_parent_user():
 
     assert "foreign key (user_id, thread_id)" in sql
     assert "references public.threads(user_id, id)" in sql
+
+
+def test_memory_graph_migration_adds_pinned_and_scoped_tables_with_rls():
+    sql = MEMORY_GRAPH_MIGRATION.read_text(encoding="utf-8").lower()
+
+    assert "add column if not exists pinned" in sql
+    assert "add column if not exists edited_at" in sql
+    for table in MEMORY_GRAPH_TABLES:
+        assert f"'{table}'" in sql
+    assert "alter table public.%i enable row level security" in sql
+    assert "using (user_id = auth.uid())" in sql
+    assert "with check (user_id = auth.uid())" in sql
+

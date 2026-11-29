@@ -1,9 +1,7 @@
 import asyncio
 import json
 import logging
-import threading
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 from typing import List, Literal, Optional
 from uuid import UUID
 
@@ -14,19 +12,14 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 from pymysql import MySQLError
 
+from . import memory_ops
 from .agent.analysis import PaperAnalyzer, PaperInput, demo_analysis
 from .auth import CurrentUser, get_current_user, verify_gateway_token
 from .agent.graph import build_agent
 from .config import get_settings
 from .db import dispose_engines, get_checkpointer, initialize_checkpointer, user_session
 from .demo import build_demo_reply, build_demo_sources
-from .memory import (
-    EXTRACTION_PROMPT,
-    KIND_LABELS,
-    MemoryItem,
-    MemoryStore,
-    _initial_stability,
-)
+from .memory import EXTRACTION_PROMPT, KIND_LABELS
 from .repositories import AgentContextRepository, ConversationRepository, MemoryRepository
 from .stars.api import init_stars, stars_router
 from .store import ThreadRecord
@@ -59,6 +52,23 @@ def get_agent():
     if _agent is None and settings.llm_configured:
         _agent = build_agent(settings, checkpointer=get_checkpointer())
     return _agent
+
+
+def get_memory_llm():
+    global _memory_llm
+    if _memory_llm is None and settings.llm_configured:
+        from langchain_openai import ChatOpenAI
+
+        _memory_llm = ChatOpenAI(
+            model=settings.deepseek_model,
+            api_key=settings.deepseek_api_key,
+            base_url=settings.deepseek_base_url,
+            temperature=0.1,
+            max_retries=1,
+            timeout=45,
+            model_kwargs={"response_format": {"type": "json_object"}},
+        )
+    return _memory_llm
 
 
 @asynccontextmanager
@@ -140,6 +150,41 @@ class MemoryCreate(BaseModel):
     text: str = Field(min_length=1, max_length=300)
     kind: Literal["interest", "background", "goal", "preference", "progress", "fact"] = "fact"
     importance: int = Field(default=3, ge=1, le=5)
+
+
+class MemoryUpdate(BaseModel):
+    text: Optional[str] = Field(default=None, min_length=1, max_length=300)
+    kind: Optional[
+        Literal["interest", "background", "goal", "preference", "progress", "fact"]
+    ] = None
+    importance: Optional[int] = Field(default=None, ge=1, le=5)
+    pinned: Optional[bool] = None
+
+
+class MemoryMerge(BaseModel):
+    target_id: str = Field(min_length=1, max_length=64)
+
+
+class MemoryTopicAttach(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class MemoryLinkCreate(BaseModel):
+    source: str = Field(min_length=1, max_length=64)
+    target: str = Field(min_length=1, max_length=64)
+    type: Literal["about", "related", "supersedes"]
+
+
+class MemoryTopicCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class MemoryTopicUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class MemoryTopicMerge(BaseModel):
+    target_id: str = Field(min_length=1, max_length=64)
 
 
 def message_for_agent(
@@ -272,42 +317,7 @@ def event_headers() -> dict:
 
 
 def memory_snapshot(rows: list[dict]) -> dict:
-    now = datetime.now(timezone.utc)
-    items = []
-    for row in rows:
-        last_recalled = row.get("last_recalled_at")
-        if isinstance(last_recalled, str):
-            try:
-                last_recalled = datetime.fromisoformat(last_recalled)
-            except ValueError:
-                last_recalled = now
-        if not isinstance(last_recalled, datetime):
-            last_recalled = now
-        if last_recalled.tzinfo is None:
-            last_recalled = last_recalled.replace(tzinfo=timezone.utc)
-        memory = MemoryItem(
-            id=str(row["id"]),
-            text=row["text"],
-            kind=row["kind"],
-            importance=row["importance"],
-            stability=float(row.get("stability") or 0.1),
-            created_at=str(row.get("created_at") or now.isoformat()),
-            last_recalled_at=last_recalled.isoformat(),
-            recall_count=row.get("recall_count", 0),
-            source=row.get("source", "auto"),
-            thread_id=str(row.get("thread_id") or ""),
-        )
-        items.append(memory.public(now))
-    active = [item for item in items if not item["forgotten"]]
-    average = sum(item["retention"] for item in active) / len(active) if active else 0
-    return {
-        "items": items,
-        "stats": {
-            "active": len(active),
-            "forgotten": len(items) - len(active),
-            "avg_retention": round(average, 3),
-        },
-    }
+    return memory_ops.build_snapshot(rows)
 
 
 async def live_stream(
@@ -342,21 +352,11 @@ async def live_stream(
     memory_context = None
     try:
         async with user_session(user_id) as session:
-            memories = await MemoryRepository(session).list_memories(user_id)
-        scoped_memory_store = MemoryStore.__new__(MemoryStore)
-        scoped_memory_store._lock = threading.Lock()
-        scoped_memory_store._save = lambda: None
-        scoped_memory_store._items = [
-            MemoryItem(
-                id=str(row["id"]), text=row["text"], kind=row["kind"],
-                importance=row["importance"], stability=row["stability"],
-                created_at=str(row["created_at"]),
-                last_recalled_at=str(row["last_recalled_at"]),
-                recall_count=row["recall_count"], source=row["source"],
-                thread_id=str(row["thread_id"] or ""),
-            )
-            for row in memories
-        ]
+            repository = MemoryRepository(session)
+            memories = await repository.list_memories(user_id)
+            memory_topics = await repository.list_topics(user_id)
+            memory_links = await repository.list_links(user_id)
+        scoped_memory_store = memory_ops.scoped_store(memories, memory_topics, memory_links)
         memory_context = scoped_memory_store.context_for(f"{record.title}\n{message}")
         recalled = memory_context.get("episodic") or []
         if recalled:
@@ -551,49 +551,31 @@ async def persist_extracted_memories(
     thread_id: str,
     profile_text: str,
 ) -> None:
-    global _memory_llm
-    extractor = MemoryStore.__new__(MemoryStore)
-    if _memory_llm is None and settings.llm_configured:
-        from langchain_openai import ChatOpenAI
-
-        _memory_llm = ChatOpenAI(
-            model=settings.deepseek_model,
-            api_key=settings.deepseek_api_key,
-            base_url=settings.deepseek_base_url,
-            temperature=0.1,
-            max_retries=1,
-            timeout=45,
-            model_kwargs={"response_format": {"type": "json_object"}},
-        )
-    extractor._llm = _memory_llm
-    if extractor._llm is None:
+    llm = get_memory_llm()
+    if llm is None:
         return
     try:
-        parts = [f"用户消息\n{message[:1500]}", f"助手回答\n{answer[:2000]}"]
-        if profile_text:
-            parts.append(f"学习画像\n{profile_text}")
-        response = await extractor._llm.ainvoke(
+        async with user_session(user_id) as session:
+            parts = await memory_ops.extraction_prompt_parts(
+                session, user_id, message, answer, profile_text
+            )
+        response = await llm.ainvoke(
             [
                 SystemMessage(content=EXTRACTION_PROMPT),
                 HumanMessage(content="\n\n".join(parts)),
             ]
         )
         from .memory import _content_text, _parse_extraction
-        entries = _parse_extraction(_content_text(response.content))
-        if not entries:
+
+        entries, topic_links = _parse_extraction(_content_text(response.content))
+        if not entries and not topic_links:
             return
         async with user_session(user_id) as session:
-            repository = MemoryRepository(session)
-            for item in entries:
-                await repository.create_memory(
-                    user_id,
-                    item.text,
-                    item.kind,
-                    item.importance,
-                    _initial_stability(item["importance"], item["kind"]),
-                    source="auto",
-                    thread_id=UUID(thread_id),
-                )
+            created = await memory_ops.apply_extraction(
+                session, user_id, entries, topic_links, UUID(thread_id)
+            )
+        if created:
+            logger.info("长期记忆更新：本轮抽取 %d 条", created)
     except Exception:
         logger.exception("持久化自动记忆失败")
 
@@ -763,13 +745,19 @@ async def analyze_paper(
     return {"demo": False, "cached": was_cached, "analysis": analysis.model_dump()}
 
 
+def _entity_uuid(value: str, detail: str) -> UUID:
+    try:
+        return UUID(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=detail) from exc
+
+
 @router.get("/memories")
 async def list_memories(
     user: CurrentUser = Depends(get_current_user),
     session=Depends(get_user_db_session),
 ) -> dict:
-    memories = await MemoryRepository(session).list_memories(user.id)
-    return memory_snapshot(memories)
+    return await memory_ops.snapshot_for(session, user.id)
 
 
 @router.post("/memories")
@@ -781,16 +769,58 @@ async def add_memory(
     text = payload.text.strip()
     if not text:
         raise HTTPException(status_code=422, detail="记忆内容不能为空")
-    await MemoryRepository(session).create_memory(
-        user.id,
-        text,
-        payload.kind,
-        payload.importance,
-        stability=_initial_stability(payload.importance, payload.kind),
-        source="manual",
-    )
-    memories = await MemoryRepository(session).list_memories(user.id)
-    return memory_snapshot(memories)
+    try:
+        await memory_ops.add_manual_memory(
+            session, user.id, text, payload.kind, payload.importance
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.patch("/memories/{memory_id}")
+async def update_memory(
+    memory_id: str,
+    payload: MemoryUpdate,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    if not payload.model_dump(exclude_none=True):
+        raise HTTPException(status_code=422, detail="至少提供一个要修改的字段")
+    parsed = _entity_uuid(memory_id, "memory not found")
+    try:
+        updated = await memory_ops.update_memory(
+            session,
+            user.id,
+            parsed,
+            text=payload.text,
+            kind=payload.kind,
+            importance=payload.importance,
+            pinned=payload.pinned,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="记忆不存在")
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.post("/memories/{memory_id}/merge")
+async def merge_memory(
+    memory_id: str,
+    payload: MemoryMerge,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    parsed = _entity_uuid(memory_id, "memory not found")
+    target = _entity_uuid(payload.target_id, "memory not found")
+    try:
+        merged = await memory_ops.merge_memories(session, user.id, parsed, target)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not merged:
+        raise HTTPException(status_code=404, detail="记忆不存在")
+    return await memory_ops.snapshot_for(session, user.id)
 
 
 @router.post("/memories/{memory_id}/review")
@@ -799,14 +829,10 @@ async def review_memory(
     user: CurrentUser = Depends(get_current_user),
     session=Depends(get_user_db_session),
 ) -> dict:
-    try:
-        parsed_memory_id = UUID(memory_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="memory not found") from exc
-    if not await MemoryRepository(session).review_memory(user.id, parsed_memory_id):
+    parsed = _entity_uuid(memory_id, "memory not found")
+    if not await MemoryRepository(session).review_memory(user.id, parsed):
         raise HTTPException(status_code=404, detail="记忆不存在")
-    memories = await MemoryRepository(session).list_memories(user.id)
-    return memory_snapshot(memories)
+    return await memory_ops.snapshot_for(session, user.id)
 
 
 @router.delete("/memories/{memory_id}")
@@ -815,14 +841,131 @@ async def delete_memory(
     user: CurrentUser = Depends(get_current_user),
     session=Depends(get_user_db_session),
 ) -> dict:
-    try:
-        parsed_memory_id = UUID(memory_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="memory not found") from exc
-    if not await MemoryRepository(session).delete_memory(user.id, parsed_memory_id):
+    parsed = _entity_uuid(memory_id, "memory not found")
+    if not await memory_ops.delete_memory(session, user.id, parsed):
         raise HTTPException(status_code=404, detail="记忆不存在")
-    memories = await MemoryRepository(session).list_memories(user.id)
-    return memory_snapshot(memories)
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.post("/memories/{memory_id}/topics")
+async def attach_memory_topic(
+    memory_id: str,
+    payload: MemoryTopicAttach,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    parsed = _entity_uuid(memory_id, "memory not found")
+    try:
+        await memory_ops.attach_topic(session, user.id, parsed, payload.name)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.post("/memories/links")
+async def create_memory_link(
+    payload: MemoryLinkCreate,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    try:
+        await memory_ops.add_link(
+            session, user.id, payload.source, payload.target, payload.type
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.delete("/memories/links/{link_id}")
+async def delete_memory_link(
+    link_id: str,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    parsed = _entity_uuid(link_id, "关系不存在")
+    if not await memory_ops.remove_link(session, user.id, parsed):
+        raise HTTPException(status_code=404, detail="关系不存在")
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.post("/memories/topics")
+async def create_memory_topic(
+    payload: MemoryTopicCreate,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    try:
+        await memory_ops.create_topic(session, user.id, payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.patch("/memories/topics/{topic_id}")
+async def update_memory_topic(
+    topic_id: str,
+    payload: MemoryTopicUpdate,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    parsed = _entity_uuid(topic_id, "topic not found")
+    try:
+        renamed = await memory_ops.rename_topic(session, user.id, parsed, payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not renamed:
+        raise HTTPException(status_code=404, detail="主题不存在")
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.delete("/memories/topics/{topic_id}")
+async def delete_memory_topic(
+    topic_id: str,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    parsed = _entity_uuid(topic_id, "topic not found")
+    if not await memory_ops.delete_topic(session, user.id, parsed):
+        raise HTTPException(status_code=404, detail="主题不存在")
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.post("/memories/topics/{topic_id}/merge")
+async def merge_memory_topic(
+    topic_id: str,
+    payload: MemoryTopicMerge,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    parsed = _entity_uuid(topic_id, "topic not found")
+    target = _entity_uuid(payload.target_id, "topic not found")
+    try:
+        merged = await memory_ops.merge_topics(session, user.id, parsed, target)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not merged:
+        raise HTTPException(status_code=404, detail="主题不存在")
+    return await memory_ops.snapshot_for(session, user.id)
+
+
+@router.post("/memories/graph/rebuild")
+async def rebuild_memory_graph(
+    force: bool = False,
+    user: CurrentUser = Depends(get_current_user),
+    session=Depends(get_user_db_session),
+) -> dict:
+    llm = get_memory_llm()
+    if llm is None:
+        raise HTTPException(status_code=400, detail="未配置 DeepSeek API Key，无法自动整理主题")
+    try:
+        result = await memory_ops.rebuild_graph(session, user.id, llm, force=force)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    snapshot = await memory_ops.snapshot_for(session, user.id)
+    return {**result, "snapshot": snapshot}
 
 
 app.include_router(router)

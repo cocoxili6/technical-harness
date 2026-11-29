@@ -6,8 +6,20 @@ const HEALTH_PATH = "/api/health";
 const THREADS_PATH = "/api/threads";
 const MEMORIES_PATH = "/api/memories";
 const THREAD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const MEMORY_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
+const MEMORY_SEGMENT_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
 const MAX_BODY_BYTES = 16_384;
+
+function isMemoryApi(method: string, apiPath: string): boolean {
+  if (!["GET", "POST", "PATCH", "DELETE"].includes(method)) {
+    return false;
+  }
+  if (apiPath !== MEMORIES_PATH && !apiPath.startsWith(MEMORIES_PATH + "/")) {
+    return false;
+  }
+  return apiPath
+    .split("/")
+    .every((segment) => segment === "" || MEMORY_SEGMENT_PATTERN.test(segment));
+}
 
 function jsonResponse(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), {
@@ -56,30 +68,9 @@ export async function handleRequest(
     request.method === "GET" &&
     apiPath.startsWith(THREADS_PATH + "/") &&
     THREAD_ID_PATTERN.test(apiPath.slice(THREADS_PATH.length + 1));
-  const isMemoryList = request.method === "GET" && apiPath === MEMORIES_PATH;
-  const isMemoryAdd = request.method === "POST" && apiPath === MEMORIES_PATH;
-  const isMemoryReview =
-    request.method === "POST" &&
-    apiPath.startsWith(MEMORIES_PATH + "/") &&
-    apiPath.endsWith("/review") &&
-    MEMORY_ID_PATTERN.test(
-      apiPath.slice(MEMORIES_PATH.length + 1, -"/review".length),
-    );
-  const isMemoryDelete =
-    request.method === "DELETE" &&
-    apiPath.startsWith(MEMORIES_PATH + "/") &&
-    MEMORY_ID_PATTERN.test(apiPath.slice(MEMORIES_PATH.length + 1));
+  const memoryApi = isMemoryApi(request.method, apiPath);
 
-  if (
-    !isChat &&
-    !isHealth &&
-    !isThreads &&
-    !isThread &&
-    !isMemoryList &&
-    !isMemoryAdd &&
-    !isMemoryReview &&
-    !isMemoryDelete
-  ) {
+  if (!isChat && !isHealth && !isThreads && !isThread && !memoryApi) {
     return fail(404, "not_found", "Unknown endpoint.");
   }
 
@@ -93,28 +84,33 @@ export async function handleRequest(
 
   let body: BodyInit | undefined;
 
-  if (isChat || isMemoryAdd) {
-    const contentType = request.headers.get("content-type") ?? "";
-    if (!contentType.includes("application/json")) {
-      return fail(415, "unsupported_media_type", "Expected an application/json body.");
-    }
-
+  if (isChat || (memoryApi && request.method !== "GET")) {
     const rawBody = await request.text();
     if (rawBody.length > MAX_BODY_BYTES) {
       return fail(413, "payload_too_large", "The request body is too large.");
     }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawBody);
-    } catch {
-      return fail(400, "invalid_json", "The request body is not valid JSON.");
-    }
-    if (!parsed || typeof parsed !== "object") {
-      return fail(400, "invalid_body", "The request body is invalid.");
+    let parsed: unknown = null;
+    if (rawBody) {
+      const contentType = request.headers.get("content-type") ?? "";
+      if (!contentType.includes("application/json")) {
+        return fail(415, "unsupported_media_type", "Expected an application/json body.");
+      }
+
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        return fail(400, "invalid_json", "The request body is not valid JSON.");
+      }
+      if (!parsed || typeof parsed !== "object") {
+        return fail(400, "invalid_body", "The request body is invalid.");
+      }
     }
 
     if (isChat) {
+      if (!parsed) {
+        return fail(422, "invalid_message", "A chat message is required.");
+      }
       const message = (parsed as { message?: unknown }).message;
       const threadId = (parsed as { thread_id?: unknown }).thread_id;
 
@@ -128,15 +124,12 @@ export async function handleRequest(
       if (threadId !== undefined && (typeof threadId !== "string" || !THREAD_ID_PATTERN.test(threadId))) {
         return fail(422, "invalid_thread", "thread_id is invalid.");
       }
-    } else {
-      const text = (parsed as { text?: unknown }).text;
-      if (typeof text !== "string" || text.trim().length === 0 || text.length > 300) {
-        return fail(422, "invalid_memory", "text must be between 1 and 300 characters.");
-      }
     }
 
-    upstreamHeaders.set("content-type", "application/json");
-    body = rawBody;
+    if (rawBody) {
+      upstreamHeaders.set("content-type", "application/json");
+      body = rawBody;
+    }
   }
 
   const controller = new AbortController();
