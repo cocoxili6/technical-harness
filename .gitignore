@@ -3,6 +3,7 @@ backend/.venv/
 __pycache__/
 *.py[cod]
 backend/.env
+backend/env1.env
 backend/data/
 
 # Frontend
@@ -14,3 +15,6 @@ frontend/.env.local
 .qa/
 .qa-*.png
 .preview-*.png
+
+# Local isolated worktrees
+.worktrees/

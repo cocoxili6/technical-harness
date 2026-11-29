@@ -1,104 +1,49 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import {
-  addMemory,
-  attachMemoryTopic,
-  createMemoryLink,
-  createMemoryTopic,
-  deleteMemory,
-  deleteMemoryLink,
-  deleteMemoryTopic,
-  listMemories,
-  mergeMemory,
-  mergeMemoryTopic,
-  rebuildMemoryGraph,
-  renameMemoryTopic,
-  reviewMemory,
-  updateMemory,
-} from "../lib/api";
-import MemoryEditor from "./MemoryEditor.vue";
-import MemoryGraph2D from "./MemoryGraph2D.vue";
-import MemoryGraph3D from "./MemoryGraph3D.vue";
-import MemoryList from "./MemoryList.vue";
-import type {
-  MemoryItem,
-  MemoryLinkType,
-  MemorySnapshot,
-  MemoryStats,
-  MemoryTopic,
-} from "../types";
-
-const props = defineProps<{
-  llmConfigured: boolean;
-}>();
+import { addMemory, deleteMemory, listMemories, reviewMemory } from "../lib/api";
+import { relativeTime } from "../lib/format";
+import type { MemoryItem, MemoryStats } from "../types";
 
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "changed", stats: MemoryStats): void;
 }>();
 
-type Tab = "list" | "graph" | "space";
-type Selection = { type: "memory" | "topic"; id: string };
-
-const tab = ref<Tab>("list");
-const snapshot = ref<MemorySnapshot | null>(null);
+const items = ref<MemoryItem[]>([]);
+const stats = ref<MemoryStats | null>(null);
 const loading = ref(true);
 const error = ref("");
-const notice = ref("");
-const busy = ref(false);
-const busyId = ref("");
 const draft = ref("");
+const busyId = ref("");
 const adding = ref(false);
-const selected = ref<Selection | null>(null);
-const topicFormOpen = ref(false);
-const topicDraft = ref("");
-const rebuilding = ref(false);
 
-const items = computed(() => snapshot.value?.items ?? []);
-const topics = computed(() => snapshot.value?.topics ?? []);
-const links = computed(() => snapshot.value?.links ?? []);
-const stats = computed(() => snapshot.value?.stats ?? null);
+const KIND_LABELS: Record<string, string> = {
+  interest: "兴趣",
+  background: "背景",
+  goal: "目标",
+  preference: "偏好",
+  progress: "进展",
+  fact: "事实",
+};
 
-const selectedMemory = computed<MemoryItem | null>(() => {
-  if (selected.value?.type !== "memory") return null;
-  return items.value.find((item) => item.id === selected.value!.id) ?? null;
-});
+const activeItems = computed(() => items.value.filter((item) => !item.forgotten));
+const forgottenItems = computed(() => items.value.filter((item) => item.forgotten));
 
-const selectedTopic = computed<MemoryTopic | null>(() => {
-  if (selected.value?.type !== "topic") return null;
-  return topics.value.find((topic) => topic.id === selected.value!.id) ?? null;
-});
-
-const selectedId = computed(() => selected.value?.id ?? null);
-
-function apply(data: MemorySnapshot): void {
-  snapshot.value = data;
-  emit("changed", data.stats);
+function percent(item: MemoryItem): number {
+  return Math.max(0, Math.min(100, Math.round(item.retention * 100)));
 }
 
-function messageFrom(caught: unknown, fallback: string): string {
-  return caught instanceof Error && caught.message ? caught.message : fallback;
+function tone(item: MemoryItem): string {
+  const value = percent(item);
+  if (value >= 60) return "strong";
+  if (value >= 30) return "medium";
+  return "weak";
 }
 
-async function run(
-  task: () => Promise<MemorySnapshot>,
-  id = "",
-  fallback = "操作失败，请重试。",
-): Promise<boolean> {
-  busy.value = true;
-  busyId.value = id;
-  error.value = "";
-  notice.value = "";
-  try {
-    apply(await task());
-    return true;
-  } catch (caught) {
-    error.value = messageFrom(caught, fallback);
-    return false;
-  } finally {
-    busy.value = false;
-    busyId.value = "";
-  }
+function apply(snapshot: { items: MemoryItem[]; stats: MemoryStats }): void {
+  items.value = snapshot.items;
+  stats.value = snapshot.stats;
+  emit("changed", snapshot.stats);
 }
 
 async function load(): Promise<void> {
@@ -107,7 +52,7 @@ async function load(): Promise<void> {
   try {
     apply(await listMemories());
   } catch (caught) {
-    error.value = messageFrom(caught, "记忆加载失败，请重试。");
+    error.value = caught instanceof Error ? caught.message : "记忆加载失败，请重试。";
   } finally {
     loading.value = false;
   }
@@ -118,191 +63,54 @@ async function submitAdd(): Promise<void> {
   if (!text || adding.value) return;
   adding.value = true;
   error.value = "";
-  notice.value = "";
   try {
     apply(await addMemory(text));
     draft.value = "";
   } catch (caught) {
-    error.value = messageFrom(caught, "保存失败，请重试。");
+    error.value = caught instanceof Error ? caught.message : "保存失败，请重试。";
   } finally {
     adding.value = false;
   }
 }
 
-function review(memoryId: string): void {
-  void run(() => reviewMemory(memoryId), memoryId, "复习失败，请重试。");
-}
-
-async function removeItem(memoryId: string): Promise<void> {
-  if (await run(() => deleteMemory(memoryId), memoryId, "删除失败，请重试。")) {
-    if (selected.value?.id === memoryId) selected.value = null;
-    notice.value = "已删除，并防止自动抽取再写回。";
-  }
-}
-
-function togglePin(item: MemoryItem): void {
-  void run(
-    () => updateMemory(item.id, { pinned: !item.pinned }),
-    item.id,
-    "置顶失败，请重试。",
-  );
-}
-
-function openMemory(memoryId: string): void {
-  selected.value = { type: "memory", id: memoryId };
-}
-
-function onGraphSelect(nodeId: string): void {
-  if (items.value.some((item) => item.id === nodeId)) {
-    selected.value = { type: "memory", id: nodeId };
-  } else if (topics.value.some((topic) => topic.id === nodeId)) {
-    selected.value = { type: "topic", id: nodeId };
-  }
-}
-
-async function saveMemory(
-  memoryId: string,
-  patch: { text: string; kind: string; importance: number; pinned: boolean },
-): Promise<void> {
-  if (
-    await run(
-      () => updateMemory(memoryId, patch),
-      memoryId,
-      "保存失败，请重试。",
-    )
-  ) {
-    notice.value = "修改已保存。";
-  }
-}
-
-async function mergeSelectedMemory(sourceId: string, targetId: string): Promise<void> {
-  if (
-    await run(
-      () => mergeMemory(sourceId, targetId),
-      sourceId,
-      "合并失败，请重试。",
-    )
-  ) {
-    selected.value = { type: "memory", id: targetId };
-    notice.value = "已合并，关系和主题已转到目标条目。";
-  }
-}
-
-async function deleteSelectedMemory(memoryId: string): Promise<void> {
-  if (await run(() => deleteMemory(memoryId), memoryId, "删除失败，请重试。")) {
-    selected.value = null;
-    notice.value = "已删除，并防止自动抽取再写回。";
-  }
-}
-
-async function addTopicToMemory(memoryId: string, name: string): Promise<void> {
-  await run(
-    () => attachMemoryTopic(memoryId, name),
-    memoryId,
-    "添加主题失败，请重试。",
-  );
-}
-
-async function removeRelation(linkId: string): Promise<void> {
-  await run(() => deleteMemoryLink(linkId), "", "删除关系失败，请重试。");
-}
-
-async function renameTopic(topicId: string, name: string): Promise<void> {
-  if (
-    await run(
-      () => renameMemoryTopic(topicId, name),
-      topicId,
-      "重命名失败，请重试。",
-    )
-  ) {
-    notice.value = "主题已重命名，旧名保留为别名。";
-  }
-}
-
-async function deleteSelectedTopic(topicId: string): Promise<void> {
-  if (await run(() => deleteMemoryTopic(topicId), topicId, "删除主题失败，请重试。")) {
-    selected.value = null;
-    notice.value = "主题已删除。";
-  }
-}
-
-async function mergeSelectedTopic(sourceId: string, targetId: string): Promise<void> {
-  if (
-    await run(
-      () => mergeMemoryTopic(sourceId, targetId),
-      sourceId,
-      "合并主题失败，请重试。",
-    )
-  ) {
-    selected.value = { type: "topic", id: targetId };
-    notice.value = "主题已合并。";
-  }
-}
-
-async function connectNodes(payload: {
-  source: string;
-  target: string;
-  type: MemoryLinkType;
-}): Promise<void> {
-  if (
-    await run(
-      () => createMemoryLink(payload.source, payload.target, payload.type),
-      "",
-      "建立关系失败，请重试。",
-    )
-  ) {
-    notice.value = "关系已建立。";
-  }
-}
-
-async function submitTopic(): Promise<void> {
-  const name = topicDraft.value.trim();
-  if (!name || busy.value) return;
-  if (await run(() => createMemoryTopic(name), "", "创建主题失败，请重试。")) {
-    topicDraft.value = "";
-    topicFormOpen.value = false;
-    notice.value = "主题已创建，可把记忆拖到主题附近或手动连线。";
-  }
-}
-
-async function rebuild(): Promise<void> {
-  if (!props.llmConfigured || rebuilding.value) return;
-  rebuilding.value = true;
+async function review(id: string): Promise<void> {
+  busyId.value = id;
   error.value = "";
-  notice.value = "";
   try {
-    const result = await rebuildMemoryGraph();
-    apply(result.snapshot);
-    notice.value = result.tagged
-      ? `已整理 ${result.tagged} 条记忆的主题。`
-      : "没有需要整理的记忆（或模型未返回结果）。";
+    apply(await reviewMemory(id));
   } catch (caught) {
-    error.value = messageFrom(caught, "整理失败，请检查模型配置。");
+    error.value = caught instanceof Error ? caught.message : "复习失败，请重试。";
   } finally {
-    rebuilding.value = false;
+    busyId.value = "";
   }
 }
 
-function switchTab(next: Tab): void {
-  tab.value = next;
+async function remove(id: string): Promise<void> {
+  busyId.value = id;
+  error.value = "";
+  try {
+    apply(await deleteMemory(id));
+  } catch (caught) {
+    error.value = caught instanceof Error ? caught.message : "删除失败，请重试。";
+  } finally {
+    busyId.value = "";
+  }
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape") emit("close");
 }
 
 onMounted(load);
 </script>
 
 <template>
-  <div class="panel-mask" @click.self="emit('close')">
-    <aside
-      class="panel"
-      :class="{ wide: tab !== 'list' }"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="memory-title"
-    >
+  <div class="panel-mask" @click.self="emit('close')" @keydown="onKeydown">
+    <aside class="panel" role="dialog" aria-modal="true" aria-labelledby="memory-title">
       <header class="panel-head">
         <div>
           <h2 id="memory-title">长期记忆</h2>
-          <p class="panel-sub">跨会话记住你，按遗忘曲线衰减；主题与关系可编辑。</p>
+          <p class="panel-sub">跨会话记住你，并按遗忘曲线自动衰减。</p>
         </div>
         <button type="button" class="close-btn" aria-label="关闭" @click="emit('close')">
           <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -320,154 +128,100 @@ onMounted(load);
         <span>活跃 <strong>{{ stats.active }}</strong></span>
         <span>已淡忘 <strong>{{ stats.forgotten }}</strong></span>
         <span>平均强度 <strong>{{ Math.round(stats.avg_retention * 100) }}%</strong></span>
-        <span>置顶 <strong>{{ stats.pinned ?? 0 }}</strong></span>
-        <span>主题 <strong>{{ stats.topics ?? 0 }}</strong></span>
-        <span>连线 <strong>{{ stats.links ?? 0 }}</strong></span>
       </div>
 
-      <div class="tabs" role="tablist" aria-label="记忆视图">
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="tab === 'list'"
-          :class="{ active: tab === 'list' }"
-          @click="switchTab('list')"
-        >
-          列表
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="tab === 'graph'"
-          :class="{ active: tab === 'graph' }"
-          @click="switchTab('graph')"
-        >
-          图谱
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="tab === 'space'"
-          :class="{ active: tab === 'space' }"
-          @click="switchTab('space')"
-        >
-          3D 漫游
-        </button>
-      </div>
-
-      <p v-if="tab === 'list'" class="curve-note">
-        强度 R = e<sup>−t/S</sup>：每条记忆有稳定度 S（天），t 天没被用到就衰减。对话命中、图中点开或「复习」都会强化。注入分三层：置顶常驻、背景/学习偏好常驻、兴趣/目标/进展/事实按问题与主题关系检索。删除会留下墓碑，自动抽取不会再把相同内容写回。
+      <p class="curve-note">
+        强度 R = e<sup>−t/S</sup>：每条记忆有稳定度 S（天），t 天没被用到就衰减。对话命中或点「复习」都会让 S
+        增长；R 低于 10% 记为淡忘，不再参与回答。注入分两层：背景/学习偏好常驻，兴趣/目标/进展/事实按会话方向与当前问题检索。
       </p>
 
-      <p v-if="notice" class="panel-status ok">{{ notice }}</p>
+      <form class="add-form" @submit.prevent="submitAdd">
+        <input
+          v-model="draft"
+          type="text"
+          maxlength="300"
+          placeholder="手动记一条，例如：我在做多智能体强化学习"
+          aria-label="新增记忆"
+        />
+        <button type="submit" :disabled="!draft.trim() || adding">
+          {{ adding ? "保存中" : "记住" }}
+        </button>
+      </form>
+
       <p v-if="loading" class="panel-status">正在读取记忆…</p>
-      <p v-else-if="error && !snapshot" class="panel-status error">
+      <p v-else-if="error" class="panel-status error">
         {{ error }}
         <button type="button" class="retry" @click="load">重试</button>
       </p>
 
-      <div v-else-if="snapshot" class="panel-body" :class="{ 'graph-body': tab !== 'list' }">
-        <template v-if="tab === 'list'">
-          <form class="add-form" @submit.prevent="submitAdd">
-            <input
-              v-model="draft"
-              type="text"
-              maxlength="300"
-              placeholder="手动记一条，例如：我在做多智能体强化学习"
-              aria-label="新增记忆"
-            />
-            <button type="submit" :disabled="!draft.trim() || adding">
-              {{ adding ? "保存中" : "记住" }}
-            </button>
-          </form>
-
-          <p v-if="error" class="panel-status error inline">{{ error }}</p>
-
-          <MemoryList
-            :items="snapshot.items"
-            :busy-id="busyId"
-            @review="review"
-            @delete="removeItem"
-            @edit="openMemory"
-            @pin="togglePin"
-          />
-
-          <p class="panel-foot">
-            记忆保存在本机 <code>backend/data/memories.json</code>；「图谱」里可以给记忆挂主题、连关系、合并重复条目。自动抽取需要配置 DeepSeek Key；未配置时可手动维护。
+      <template v-else>
+        <section class="group">
+          <h3>活跃记忆 <span>{{ activeItems.length }}</span></h3>
+          <p v-if="!activeItems.length" class="empty">
+            还没有长期记忆。对话几轮后，关于你的兴趣、背景和进展会记录在这里；也可以在上方手动添加。
           </p>
-        </template>
+          <article v-for="item in activeItems" :key="item.id" class="memory-item">
+            <div class="item-top">
+              <span class="kind">{{ KIND_LABELS[item.kind] ?? item.kind }}</span>
+              <span class="score" :class="tone(item)">{{ percent(item) }}%</span>
+            </div>
+            <p class="item-text">{{ item.text }}</p>
+            <div class="bar"><span class="fill" :class="tone(item)" :style="{ width: `${percent(item)}%` }"></span></div>
+            <p class="item-meta">
+              重要度 {{ item.importance }}/5 · 稳定度 {{ item.stability_days }} 天 · 回想
+              {{ item.recall_count }} 次 · 上次 {{ relativeTime(item.last_recalled_at) }}
+            </p>
+            <div class="item-actions">
+              <button type="button" :disabled="busyId === item.id" @click="review(item.id)">
+                复习
+              </button>
+              <button
+                type="button"
+                class="danger"
+                :disabled="busyId === item.id"
+                @click="remove(item.id)"
+              >
+                删除
+              </button>
+            </div>
+          </article>
+        </section>
 
-        <template v-else-if="tab === 'graph'">
-          <div class="graph-tools">
-            <button type="button" @click="topicFormOpen = !topicFormOpen">
-              ＋ 主题
-            </button>
-            <button
-              type="button"
-              :disabled="!llmConfigured || rebuilding"
-              :title="llmConfigured ? '为未标注的记忆自动补主题' : '需要配置 DEEPSEEK_API_KEY'"
-              @click="rebuild"
-            >
-              {{ rebuilding ? "整理中…" : "整理主题" }}
-            </button>
-            <span class="tool-note">
-              {{
-                llmConfigured
-                  ? "自动整理只处理还没有主题的记忆。"
-                  : "配置 DeepSeek Key 后可自动整理主题；现在可手动建主题、连线。"
-              }}
-            </span>
-          </div>
+        <section v-if="forgottenItems.length" class="group">
+          <h3>已淡忘 <span>{{ forgottenItems.length }}</span></h3>
+          <article
+            v-for="item in forgottenItems"
+            :key="item.id"
+            class="memory-item forgotten"
+          >
+            <div class="item-top">
+              <span class="kind">{{ KIND_LABELS[item.kind] ?? item.kind }}</span>
+              <span class="score weak">{{ percent(item) }}%</span>
+            </div>
+            <p class="item-text">{{ item.text }}</p>
+            <div class="bar"><span class="fill weak" :style="{ width: `${percent(item)}%` }"></span></div>
+            <p class="item-meta">稳定度 {{ item.stability_days }} 天 · 回想 {{ item.recall_count }} 次</p>
+            <div class="item-actions">
+              <button type="button" :disabled="busyId === item.id" @click="review(item.id)">
+                恢复并复习
+              </button>
+              <button
+                type="button"
+                class="danger"
+                :disabled="busyId === item.id"
+                @click="remove(item.id)"
+              >
+                删除
+              </button>
+            </div>
+          </article>
+          <p class="forgotten-note">淡忘的记忆不参与回答；恢复后强度回到 100%。</p>
+        </section>
+      </template>
 
-          <form v-if="topicFormOpen" class="topic-form" @submit.prevent="submitTopic">
-            <input
-              v-model="topicDraft"
-              type="text"
-              maxlength="40"
-              placeholder="新主题名，例如：联邦学习隐私保护"
-            />
-            <button type="submit" :disabled="busy || !topicDraft.trim()">创建</button>
-          </form>
-
-          <p v-if="error" class="panel-status error inline">{{ error }}</p>
-
-          <MemoryGraph2D
-            :snapshot="snapshot"
-            :selected-id="selectedId"
-            @select="onGraphSelect"
-            @connect="connectNodes"
-          />
-        </template>
-
-        <template v-else>
-          <p v-if="error" class="panel-status error inline">{{ error }}</p>
-          <MemoryGraph3D
-            :snapshot="snapshot"
-            :selected-id="selectedId"
-            @select="onGraphSelect"
-          />
-        </template>
-      </div>
-
-      <MemoryEditor
-        v-if="snapshot && (selectedMemory || selectedTopic)"
-        :memory="selectedMemory"
-        :topic="selectedTopic"
-        :items="snapshot.items"
-        :topics="snapshot.topics"
-        :links="snapshot.links"
-        :busy="busy"
-        @close="selected = null"
-        @save-memory="saveMemory"
-        @review="review"
-        @delete-memory="deleteSelectedMemory"
-        @merge-memory="mergeSelectedMemory"
-        @add-topic="addTopicToMemory"
-        @rename-topic="renameTopic"
-        @delete-topic="deleteSelectedTopic"
-        @merge-topic="mergeSelectedTopic"
-        @remove-link="removeRelation"
-      />
+      <p class="panel-foot">
+        记忆按账户保存在 Supabase。自动抽取需要配置 DeepSeek Key；未配置时可手动添加。
+      </p>
     </aside>
   </div>
 </template>
@@ -483,26 +237,18 @@ onMounted(load);
 }
 
 .panel {
-  position: relative;
-  display: flex;
-  flex-direction: column;
   width: min(480px, 100%);
   height: 100%;
-  overflow: hidden;
-  padding: 22px 26px 0;
+  overflow-y: auto;
+  padding: 22px 26px 40px;
   background: var(--surface);
   border-left: 1px solid var(--line);
   box-shadow: -8px 0 24px rgba(32, 30, 26, 0.08);
   animation: slide-in 220ms ease both;
 }
 
-.panel.wide {
-  width: min(1060px, 100%);
-}
-
 .panel-head {
   display: flex;
-  flex: none;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
@@ -544,15 +290,14 @@ onMounted(load);
 
 .stats {
   display: flex;
-  flex: none;
   flex-wrap: wrap;
-  gap: 6px 16px;
-  margin-top: 14px;
-  padding: 8px 12px;
+  gap: 6px 18px;
+  margin-top: 16px;
+  padding: 9px 12px;
   border: 1px solid var(--line);
   background: rgba(251, 248, 241, 0.6);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted);
 }
 
@@ -562,60 +307,17 @@ onMounted(load);
   color: var(--ink);
 }
 
-.tabs {
-  display: flex;
-  flex: none;
-  gap: 2px;
-  margin-top: 12px;
-  border-bottom: 1px solid var(--line);
-}
-
-.tabs button {
-  padding: 7px 14px;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.tabs button:hover {
-  color: var(--ink);
-}
-
-.tabs button.active {
-  border-bottom-color: var(--accent);
-  color: var(--accent-deep);
-}
-
 .curve-note {
-  flex: none;
-  margin: 10px 0 0;
-  font-size: 10.5px;
+  margin: 12px 0 0;
+  font-size: 11px;
   line-height: 1.75;
   color: var(--muted);
 }
 
-.panel-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding-bottom: 28px;
-}
-
-.panel-body.graph-body {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  padding-bottom: 18px;
-}
-
 .add-form {
   display: flex;
-  flex: none;
   gap: 8px;
-  margin-top: 14px;
+  margin-top: 16px;
 }
 
 .add-form input {
@@ -626,6 +328,11 @@ onMounted(load);
   background: rgba(251, 248, 241, 0.6);
   color: var(--ink);
   font-size: 12.5px;
+}
+
+.add-form input:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .add-form button {
@@ -643,89 +350,14 @@ onMounted(load);
   opacity: 0.45;
 }
 
-.graph-tools {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 0 0;
-}
-
-.graph-tools button {
-  padding: 3px 10px;
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--ink-soft);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.graph-tools button:hover:not(:disabled) {
-  border-color: var(--accent);
-  color: var(--accent-deep);
-}
-
-.graph-tools button:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
-}
-
-.tool-note {
-  flex: 1;
-  min-width: 180px;
-  font-size: 10px;
-  color: var(--muted);
-}
-
-.topic-form {
-  display: flex;
-  flex: none;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.topic-form input {
-  flex: 1;
-  min-width: 0;
-  padding: 6px 9px;
-  border: 1px solid var(--line);
-  background: rgba(251, 248, 241, 0.7);
-  font-size: 12px;
-}
-
-.topic-form button {
-  flex: none;
-  padding: 0 12px;
-  border: 1px solid var(--accent);
-  background: var(--accent);
-  color: #fbf8f1;
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.topic-form button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
 .panel-status {
-  flex: none;
-  margin: 16px 0 0;
-  font-size: 12px;
+  margin: 28px 0 0;
+  font-size: 13px;
   color: var(--muted);
-}
-
-.panel-status.inline {
-  margin: 8px 0 0;
 }
 
 .panel-status.error {
   color: var(--danger);
-}
-
-.panel-status.ok {
-  color: var(--ok);
 }
 
 .retry {
@@ -738,8 +370,155 @@ onMounted(load);
   cursor: pointer;
 }
 
+.group {
+  margin-top: 26px;
+}
+
+.group h3 {
+  margin: 0 0 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  color: var(--accent);
+}
+
+.group h3 span {
+  color: var(--muted);
+}
+
+.empty {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--muted);
+}
+
+.memory-item {
+  padding: 12px 13px 13px;
+  border: 1px solid var(--line);
+  background: rgba(251, 248, 241, 0.55);
+}
+
+.memory-item + .memory-item {
+  margin-top: 8px;
+}
+
+.memory-item.forgotten {
+  opacity: 0.72;
+}
+
+.item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kind {
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.8;
+  color: var(--ink-soft);
+}
+
+.score {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.score.strong {
+  color: var(--ok);
+}
+
+.score.medium {
+  color: #b4842b;
+}
+
+.score.weak {
+  color: var(--danger);
+}
+
+.item-text {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--ink);
+}
+
+.bar {
+  height: 3px;
+  margin-top: 9px;
+  background: var(--paper-deep);
+  overflow: hidden;
+}
+
+.fill {
+  display: block;
+  height: 100%;
+  transition: width 240ms ease;
+}
+
+.fill.strong {
+  background: var(--ok);
+}
+
+.fill.medium {
+  background: #b4842b;
+}
+
+.fill.weak {
+  background: var(--danger);
+}
+
+.item-meta {
+  margin: 8px 0 0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.item-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.item-actions button {
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.item-actions button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-deep);
+}
+
+.item-actions button.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.item-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.forgotten-note {
+  margin: 8px 0 0;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
 .panel-foot {
-  margin: 24px 0 0;
+  margin: 26px 0 0;
   padding-top: 14px;
   border-top: 1px solid var(--line);
   font-size: 11px;
@@ -761,23 +540,19 @@ onMounted(load);
   }
 }
 
-@media (max-width: 700px) {
+@media (max-width: 640px) {
   .panel {
-    padding: 18px 16px 0;
-  }
-
-  .panel.wide {
-    width: 100%;
-  }
-
-  .stats {
-    gap: 4px 12px;
+    padding: 18px 18px 36px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .panel {
     animation: none;
+  }
+
+  .fill {
+    transition: none;
   }
 }
 </style>
