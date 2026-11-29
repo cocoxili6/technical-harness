@@ -148,6 +148,8 @@ export interface StarsUserStats {
   favorites: number;
   submissions: number;
   reviews: number;
+  is_member: boolean;
+  balance_cents: number;
 }
 
 export interface StarsAuthor {
@@ -206,6 +208,37 @@ export interface StarsMeta {
   overview: StarsOverview;
   fields: string[];
   verdicts: string[];
+  salon_price_cents: number;
+  recharge_tiers: number[];
+}
+
+export interface StarsSalonAuthor {
+  id: number | null;
+  nickname: string;
+  affiliation: string;
+  is_member: boolean;
+}
+
+export interface StarsSalonMessage {
+  id: number;
+  paper_id: number;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
+  author: StarsSalonAuthor;
+}
+
+export interface StarsDiscussion {
+  messages: StarsSalonMessage[];
+  price_cents: number;
+  balance_cents: number | null;
+  is_member: boolean;
+}
+
+export interface StarsMembership {
+  stats: StarsUserStats;
+  price_cents: number;
+  tiers: number[];
 }
 
 export interface StarsSessionPayload {

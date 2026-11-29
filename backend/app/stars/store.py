@@ -7,7 +7,7 @@ import secrets
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pymysql
 from pymysql.cursors import DictCursor
@@ -37,6 +37,8 @@ SCHEMA = [
         nickname VARCHAR(40) NOT NULL,
         affiliation VARCHAR(80) NOT NULL DEFAULT '',
         password_hash VARCHAR(255) NOT NULL,
+        is_member TINYINT(1) NOT NULL DEFAULT 0,
+        balance_cents INT NOT NULL DEFAULT 0,
         created_at DATETIME NOT NULL,
         PRIMARY KEY (id),
         UNIQUE KEY uniq_stars_username (username)
@@ -103,6 +105,39 @@ SCHEMA = [
             REFERENCES stars_users (id) ON DELETE CASCADE,
         CONSTRAINT fk_stars_favorites_paper FOREIGN KEY (paper_id)
             REFERENCES stars_papers (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS stars_salon_messages (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        paper_id INT UNSIGNED NOT NULL,
+        user_id INT UNSIGNED NULL,
+        role VARCHAR(12) NOT NULL,
+        content TEXT NOT NULL,
+        created_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        KEY idx_stars_salon_paper (paper_id, id),
+        CONSTRAINT fk_stars_salon_paper FOREIGN KEY (paper_id)
+            REFERENCES stars_papers (id) ON DELETE CASCADE,
+        CONSTRAINT fk_stars_salon_user FOREIGN KEY (user_id)
+            REFERENCES stars_users (id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS stars_wallet_ledger (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        user_id INT UNSIGNED NOT NULL,
+        kind VARCHAR(12) NOT NULL,
+        amount_cents INT NOT NULL,
+        balance_after_cents INT NOT NULL,
+        paper_id INT UNSIGNED NULL,
+        created_at DATETIME NOT NULL,
+        PRIMARY KEY (id),
+        KEY idx_stars_ledger_user (user_id, id),
+        CONSTRAINT fk_stars_ledger_user FOREIGN KEY (user_id)
+            REFERENCES stars_users (id) ON DELETE CASCADE,
+        CONSTRAINT fk_stars_ledger_paper FOREIGN KEY (paper_id)
+            REFERENCES stars_papers (id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
 ]
@@ -347,6 +382,13 @@ SEED_FAVORITES = [
     ("seed_qian", 2),
 ]
 
+SALON_SELECT = """
+    SELECT m.id, m.paper_id, m.role, m.content, m.created_at,
+           m.user_id, u.nickname, u.affiliation, u.is_member
+    FROM stars_salon_messages m
+    LEFT JOIN stars_users u ON u.id = m.user_id
+"""
+
 PAPER_COLUMNS = """
     p.id, p.title, p.field, p.abstract, p.keywords, p.author_id, p.view_count, p.created_at,
     u.nickname AS author_nickname, u.affiliation AS author_affiliation,
@@ -425,13 +467,25 @@ class SelfReview(StarsError):
     pass
 
 
+class UserNotFound(StarsError):
+    pass
+
+
+class NotMember(StarsError):
+    pass
+
+
+class InsufficientBalance(StarsError):
+    pass
+
+
 class StarsStore:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._lock = threading.Lock()
         self._ready = False
 
-    def _connect(self) -> pymysql.connections.Connection:
+    def _connect(self, autocommit: bool = True) -> pymysql.connections.Connection:
         return pymysql.connect(
             host=self.settings.mysql_host,
             port=self.settings.mysql_port,
@@ -440,7 +494,7 @@ class StarsStore:
             database=self.settings.mysql_database,
             charset="utf8mb4",
             cursorclass=DictCursor,
-            autocommit=True,
+            autocommit=autocommit,
             ssl_disabled=not self.settings.mysql_ssl,
             connect_timeout=4,
             read_timeout=10,
@@ -448,8 +502,10 @@ class StarsStore:
         )
 
     @contextmanager
-    def _connection(self) -> Iterator[pymysql.connections.Connection]:
-        conn = self._connect()
+    def _connection(
+        self, autocommit: bool = True
+    ) -> Iterator[pymysql.connections.Connection]:
+        conn = self._connect(autocommit=autocommit)
         try:
             yield conn
         finally:
@@ -465,7 +521,14 @@ class StarsStore:
                 with conn.cursor() as cur:
                     for statement in SCHEMA:
                         cur.execute(statement)
+                    self._ensure_column(
+                        cur, "stars_users", "is_member", "TINYINT(1) NOT NULL DEFAULT 0"
+                    )
+                    self._ensure_column(
+                        cur, "stars_users", "balance_cents", "INT NOT NULL DEFAULT 0"
+                    )
                     self._seed(cur)
+                    self._seed_salon(cur)
             self._ready = True
             logger.info(
                 "stars journal ready on %s:%s/%s",
@@ -535,6 +598,63 @@ class StarsStore:
             )
 
         logger.info("seeded stars journal with %s papers", len(paper_ids))
+
+    @staticmethod
+    def _ensure_column(cur, table: str, column: str, definition: str) -> None:
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM information_schema.COLUMNS"
+            " WHERE TABLE_SCHEMA = DATABASE()"
+            " AND TABLE_NAME = %s AND COLUMN_NAME = %s",
+            (table, column),
+        )
+        if not cur.fetchone()["n"]:
+            cur.execute(
+                "ALTER TABLE {} ADD COLUMN {} {}".format(table, column, definition)
+            )
+
+    def _seed_salon(self, cur) -> None:
+        cur.execute("SELECT COUNT(*) AS n FROM stars_salon_messages")
+        if cur.fetchone()["n"]:
+            return
+        cur.execute("SELECT id FROM stars_papers ORDER BY id ASC LIMIT 1")
+        paper = cur.fetchone()
+        if paper is None:
+            return
+        cur.execute(
+            "SELECT id FROM stars_users WHERE username = %s", ("seed_reviewer_b",)
+        )
+        reviewer = cur.fetchone()
+        if reviewer is None:
+            return
+        now = _utcnow()
+        cur.execute(
+            "INSERT INTO stars_salon_messages"
+            " (paper_id, user_id, role, content, created_at)"
+            " VALUES (%s, %s, 'user', %s, %s)",
+            (
+                paper["id"],
+                reviewer["id"],
+                "样本量仅为一位母亲，是否会影响结论的普遍性？作者是否考虑过增加对照样本？",
+                now - timedelta(minutes=6),
+            ),
+        )
+        cur.execute(
+            "INSERT INTO stars_salon_messages"
+            " (paper_id, user_id, role, content, created_at)"
+            " VALUES (%s, NULL, 'assistant', %s, %s)",
+            (
+                paper["id"],
+                (
+                    "感谢提问。本文采用参与式观察（n=1）构建了一个高度不可复制的家庭样本，"
+                    "其内部效度尚可，外部效度则取决于读者家中是否有母亲。建议作者在讨论部分"
+                    "明确样本边界，并补充父亲作为对照条件；若条件允许，可增加一位邻居阿姨作为"
+                    "独立验证。总体而言，选题的显然性并不构成缺陷，但结论的可推广范围可能仅限"
+                    "于本文作者的家庭。建议小修后重审。"
+                ),
+                now - timedelta(minutes=5),
+            ),
+        )
+        logger.info("seeded stars salon example thread")
 
     def register(
         self, username: str, password: str, nickname: str, affiliation: str
@@ -621,23 +741,210 @@ class StarsStore:
                     (_hash_token(token),),
                 )
 
-    def user_stats(self, user_id: int) -> Dict[str, int]:
+    def user_stats(self, user_id: int) -> Dict[str, Any]:
         self.ensure_ready()
         with self._connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT"
+                    "SELECT u.is_member, u.balance_cents,"
                     " (SELECT COUNT(*) FROM stars_favorites WHERE user_id = %s) AS favorites,"
                     " (SELECT COUNT(*) FROM stars_papers WHERE author_id = %s) AS submissions,"
-                    " (SELECT COUNT(*) FROM stars_reviews WHERE user_id = %s) AS reviews",
-                    (user_id, user_id, user_id),
+                    " (SELECT COUNT(*) FROM stars_reviews WHERE user_id = %s) AS reviews"
+                    " FROM stars_users u WHERE u.id = %s",
+                    (user_id, user_id, user_id, user_id),
                 )
                 row = cur.fetchone()
+        if row is None:
+            raise UserNotFound(user_id)
         return {
             "favorites": int(row["favorites"]),
             "submissions": int(row["submissions"]),
             "reviews": int(row["reviews"]),
+            "is_member": bool(row["is_member"]),
+            "balance_cents": int(row["balance_cents"]),
         }
+
+    def recharge(self, user_id: int, amount_cents: int) -> Dict[str, Any]:
+        self.ensure_ready()
+        with self._connection(autocommit=False) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE stars_users"
+                        " SET balance_cents = balance_cents + %s, is_member = 1"
+                        " WHERE id = %s",
+                        (amount_cents, user_id),
+                    )
+                    if cur.rowcount != 1:
+                        raise UserNotFound(user_id)
+                    cur.execute(
+                        "SELECT balance_cents FROM stars_users WHERE id = %s",
+                        (user_id,),
+                    )
+                    balance_after = int(cur.fetchone()["balance_cents"])
+                    cur.execute(
+                        "INSERT INTO stars_wallet_ledger"
+                        " (user_id, kind, amount_cents, balance_after_cents, paper_id, created_at)"
+                        " VALUES (%s, 'recharge', %s, %s, NULL, %s)",
+                        (user_id, amount_cents, balance_after, _utcnow()),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return self.user_stats(user_id)
+
+    def reserve_salon_turn(
+        self, paper_id: int, user_id: int, content: str, price_cents: int
+    ) -> Tuple[Dict[str, Any], int]:
+        self.ensure_ready()
+        with self._connection(autocommit=False) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id FROM stars_papers WHERE id = %s", (paper_id,)
+                    )
+                    if cur.fetchone() is None:
+                        raise PaperNotFound(paper_id)
+                    cur.execute(
+                        "UPDATE stars_users SET balance_cents = balance_cents - %s"
+                        " WHERE id = %s AND is_member = 1 AND balance_cents >= %s",
+                        (price_cents, user_id, price_cents),
+                    )
+                    if cur.rowcount != 1:
+                        cur.execute(
+                            "SELECT is_member, balance_cents FROM stars_users"
+                            " WHERE id = %s",
+                            (user_id,),
+                        )
+                        row = cur.fetchone()
+                        if row is None:
+                            raise UserNotFound(user_id)
+                        if not row["is_member"]:
+                            raise NotMember(user_id)
+                        raise InsufficientBalance(user_id)
+                    cur.execute(
+                        "SELECT balance_cents FROM stars_users WHERE id = %s",
+                        (user_id,),
+                    )
+                    balance_after = int(cur.fetchone()["balance_cents"])
+                    now = _utcnow()
+                    cur.execute(
+                        "INSERT INTO stars_salon_messages"
+                        " (paper_id, user_id, role, content, created_at)"
+                        " VALUES (%s, %s, 'user', %s, %s)",
+                        (paper_id, user_id, content, now),
+                    )
+                    message_id = int(cur.lastrowid)
+                    cur.execute(
+                        "INSERT INTO stars_wallet_ledger"
+                        " (user_id, kind, amount_cents, balance_after_cents, paper_id, created_at)"
+                        " VALUES (%s, 'spend', %s, %s, %s, %s)",
+                        (user_id, price_cents, balance_after, paper_id, now),
+                    )
+                    cur.execute(
+                        SALON_SELECT + " WHERE m.id = %s", (message_id,)
+                    )
+                    message_row = cur.fetchone()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return self._salon_message(message_row), balance_after
+
+    def refund_salon_turn(
+        self, paper_id: int, user_id: int, price_cents: int
+    ) -> int:
+        self.ensure_ready()
+        with self._connection(autocommit=False) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE stars_users SET balance_cents = balance_cents + %s"
+                        " WHERE id = %s",
+                        (price_cents, user_id),
+                    )
+                    if cur.rowcount != 1:
+                        raise UserNotFound(user_id)
+                    cur.execute(
+                        "SELECT balance_cents FROM stars_users WHERE id = %s",
+                        (user_id,),
+                    )
+                    balance_after = int(cur.fetchone()["balance_cents"])
+                    cur.execute(
+                        "INSERT INTO stars_wallet_ledger"
+                        " (user_id, kind, amount_cents, balance_after_cents, paper_id, created_at)"
+                        " VALUES (%s, 'refund', %s, %s, %s, %s)",
+                        (user_id, price_cents, balance_after, paper_id, _utcnow()),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return balance_after
+
+    def add_salon_reply(self, paper_id: int, content: str) -> Dict[str, Any]:
+        self.ensure_ready()
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO stars_salon_messages"
+                    " (paper_id, user_id, role, content, created_at)"
+                    " VALUES (%s, NULL, 'assistant', %s, %s)",
+                    (paper_id, content, _utcnow()),
+                )
+                message_id = int(cur.lastrowid)
+                cur.execute(SALON_SELECT + " WHERE m.id = %s", (message_id,))
+                row = cur.fetchone()
+        return self._salon_message(row)
+
+    def salon_messages(self, paper_id: int, limit: int = 300) -> List[Dict[str, Any]]:
+        self.ensure_ready()
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    SALON_SELECT
+                    + " WHERE m.paper_id = %s ORDER BY m.id ASC LIMIT %s",
+                    (paper_id, limit),
+                )
+                rows = cur.fetchall()
+        return [self._salon_message(row) for row in rows]
+
+    def salon_context(self, paper_id: int, limit: int = 24) -> List[Dict[str, Any]]:
+        self.ensure_ready()
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT m.role, m.content, u.nickname, u.affiliation"
+                    " FROM stars_salon_messages m"
+                    " LEFT JOIN stars_users u ON u.id = m.user_id"
+                    " WHERE m.paper_id = %s ORDER BY m.id DESC LIMIT %s",
+                    (paper_id, limit),
+                )
+                rows = list(reversed(cur.fetchall()))
+        return [
+            {
+                "role": row["role"],
+                "content": row["content"],
+                "nickname": row["nickname"] or "",
+                "affiliation": row["affiliation"] or "",
+            }
+            for row in rows
+        ]
+
+    def paper_context(self, paper_id: int) -> Optional[Dict[str, Any]]:
+        self.ensure_ready()
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT p.title, p.field, p.abstract, p.keywords, p.content,"
+                    " u.nickname, u.affiliation"
+                    " FROM stars_papers p JOIN stars_users u ON u.id = p.author_id"
+                    " WHERE p.id = %s",
+                    (paper_id,),
+                )
+                row = cur.fetchone()
+        return dict(row) if row else None
 
     def overview(self) -> Dict[str, Any]:
         self.ensure_ready()
@@ -867,6 +1174,31 @@ class StarsStore:
             },
             "favorited": bool(row["favorited"]),
             "reviewed": bool(row["reviewed"]),
+        }
+
+    @staticmethod
+    def _salon_message(row) -> Dict[str, Any]:
+        if row["role"] == "assistant" or row["user_id"] is None:
+            author = {
+                "id": None,
+                "nickname": "值班编辑",
+                "affiliation": "群星闪耀学报 · 学术沙龙",
+                "is_member": True,
+            }
+        else:
+            author = {
+                "id": int(row["user_id"]),
+                "nickname": row["nickname"] or "已注销学者",
+                "affiliation": row["affiliation"] or "",
+                "is_member": bool(row["is_member"]),
+            }
+        return {
+            "id": int(row["id"]),
+            "paper_id": int(row["paper_id"]),
+            "role": row["role"],
+            "content": row["content"],
+            "created_at": _iso(row["created_at"]),
+            "author": author,
         }
 
     @staticmethod

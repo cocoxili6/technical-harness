@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import MarkdownBody from "./MarkdownBody.vue";
 import StarsAuthModal from "./StarsAuthModal.vue";
+import StarsAvatar from "./StarsAvatar.vue";
 import StarsComposeModal from "./StarsComposeModal.vue";
+import StarsMemberModal from "./StarsMemberModal.vue";
 import { relativeTime } from "../lib/format";
 import {
   createStarsReview,
+  getStarsDiscussion,
   getStarsMe,
   getStarsMeta,
   getStarsPaper,
@@ -14,12 +17,14 @@ import {
   setStarsToken,
   starsToken,
   StarsApiError,
+  streamStarsSalon,
   toggleStarsFavorite,
 } from "../lib/starsApi";
 import type {
   StarsMeta,
   StarsPaperDetail,
   StarsPaperSummary,
+  StarsSalonMessage,
   StarsScope,
   StarsSort,
   StarsUser,
@@ -58,6 +63,17 @@ const reviewScore = ref(5);
 const reviewContent = ref("");
 const reviewSubmitting = ref(false);
 
+const memberOpen = ref(false);
+const salonMessages = ref<StarsSalonMessage[]>([]);
+const salonListEl = ref<HTMLElement | null>(null);
+const salonLoading = ref(false);
+const salonError = ref("");
+const salonText = ref("");
+const salonStreaming = ref(false);
+const salonStreamText = ref("");
+const salonStatus = ref("");
+let salonAbort: AbortController | null = null;
+
 const tabs: Array<{ key: StarsScope; label: string }> = [
   { key: "all", label: "本期目录" },
   { key: "favorites", label: "我的文献库" },
@@ -66,6 +82,11 @@ const tabs: Array<{ key: StarsScope; label: string }> = [
 
 const fields = computed(() => meta.value?.fields ?? []);
 const verdicts = computed(() => meta.value?.verdicts ?? []);
+const salonPrice = computed(() => meta.value?.salon_price_cents ?? 2);
+const repliesLeft = computed(() => {
+  if (!salonPrice.value) return 0;
+  return Math.floor((userStats.value?.balance_cents ?? 0) / salonPrice.value);
+});
 const isAuthor = computed(
   () => Boolean(user.value && detail.value && detail.value.author.id === user.value.id),
 );
@@ -148,6 +169,175 @@ async function loadPapers(): Promise<void> {
   }
 }
 
+function money(cents: number): string {
+  return (cents / 100).toFixed(2);
+}
+
+function scrollSalonToBottom(force = false): void {
+  requestAnimationFrame(() => {
+    const element = salonListEl.value;
+    if (!element) return;
+    const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
+    if (!force && distance > 140) return;
+    element.scrollTop = element.scrollHeight;
+  });
+}
+
+async function loadDiscussion(paperId = detail.value?.id): Promise<void> {
+  if (!paperId) return;
+  salonLoading.value = true;
+  salonError.value = "";
+  try {
+    const data = await getStarsDiscussion(paperId);
+    salonMessages.value = data.messages;
+  } catch (err) {
+    salonError.value =
+      err instanceof Error ? err.message : "沙龙记录加载失败。";
+  } finally {
+    salonLoading.value = false;
+    void nextTick(() => scrollSalonToBottom(true));
+  }
+}
+
+async function refreshUserStats(): Promise<void> {
+  if (!starsToken()) return;
+  try {
+    const me = await getStarsMe();
+    user.value = me.user;
+    userStats.value = me.stats;
+  } catch {
+    // 余额刷新失败不影响论文阅读
+  }
+}
+
+function stopSalonStream(): void {
+  salonAbort?.abort();
+  salonAbort = null;
+}
+
+function onRecharged(stats: StarsUserStats): void {
+  userStats.value = stats;
+  flash(`充值成功，当前余额 ¥${money(stats.balance_cents)}。`);
+}
+
+async function sendSalon(): Promise<void> {
+  if (!detail.value || !user.value || salonStreaming.value) return;
+  if (!userStats.value?.is_member) {
+    memberOpen.value = true;
+    return;
+  }
+  if ((userStats.value.balance_cents ?? 0) < salonPrice.value) {
+    memberOpen.value = true;
+    return;
+  }
+  const text = salonText.value.trim();
+  if (!text) return;
+
+  salonError.value = "";
+  salonStatus.value = "";
+  salonStreamText.value = "";
+  salonText.value = "";
+  salonStreaming.value = true;
+
+  const pendingId = -Date.now();
+  salonMessages.value.push({
+    id: pendingId,
+    paper_id: detail.value.id,
+    role: "user",
+    content: text,
+    created_at: new Date().toISOString(),
+    author: {
+      id: user.value.id,
+      nickname: user.value.nickname,
+      affiliation: user.value.affiliation,
+      is_member: Boolean(userStats.value?.is_member),
+    },
+  });
+
+  void nextTick(() => scrollSalonToBottom(true));
+
+  const controller = new AbortController();
+  salonAbort = controller;
+  let saved = false;
+  let streamed = "";
+
+  try {
+    await streamStarsSalon(
+      detail.value.id,
+      text,
+      {
+        onMeta: (data) => {
+          saved = true;
+          const index = salonMessages.value.findIndex(
+            (message) => message.id === pendingId,
+          );
+          if (index >= 0) salonMessages.value[index] = data.message;
+          else salonMessages.value.push(data.message);
+          if (userStats.value) {
+            userStats.value.balance_cents = data.balance_cents;
+          }
+          void nextTick(() => scrollSalonToBottom(true));
+        },
+        onStatus: ({ text: status }) => {
+          salonStatus.value = status;
+        },
+        onToken: ({ text: token }) => {
+          streamed += token;
+          salonStreamText.value = streamed;
+          salonStatus.value = "";
+          scrollSalonToBottom();
+        },
+        onDone: ({ reply, balance_cents }) => {
+          salonMessages.value.push(reply);
+          if (userStats.value) {
+            userStats.value.balance_cents = balance_cents;
+          }
+          salonStreamText.value = "";
+          salonStatus.value = "";
+          void nextTick(() => scrollSalonToBottom());
+        },
+        onError: (data) => {
+          salonError.value = data.message;
+          if (userStats.value && data.balance_cents !== null) {
+            userStats.value.balance_cents = data.balance_cents;
+          }
+          salonStreamText.value = "";
+          salonStatus.value = "";
+        },
+      },
+      controller.signal,
+    );
+    if (!saved && !controller.signal.aborted) {
+      salonError.value = "发言未送达，请重试。";
+    }
+  } catch (err) {
+    const aborted =
+      controller.signal.aborted ||
+      (err instanceof DOMException && err.name === "AbortError");
+    if (!aborted) {
+      salonError.value =
+        err instanceof Error ? err.message : "发言失败，请重试。";
+      if (!saved) {
+        const index = salonMessages.value.findIndex(
+          (message) => message.id === pendingId,
+        );
+        if (index >= 0) salonMessages.value.splice(index, 1);
+        salonText.value = text;
+      }
+      if (err instanceof StarsApiError && err.status === 401) {
+        clearSession();
+        memberOpen.value = false;
+      }
+      void refreshUserStats();
+    }
+  } finally {
+    if (salonAbort === controller) salonAbort = null;
+    salonStreaming.value = false;
+    salonStreamText.value = "";
+    salonStatus.value = "";
+  }
+}
+
 async function boot(): Promise<void> {
   await Promise.all([loadMeta(), loadPapers()]);
   if (!starsToken()) return;
@@ -202,6 +392,12 @@ function openCompose(): void {
 }
 
 async function openPaper(id: number): Promise<void> {
+  stopSalonStream();
+  salonMessages.value = [];
+  salonText.value = "";
+  salonError.value = "";
+  salonStreamText.value = "";
+  salonStatus.value = "";
   detailLoading.value = true;
   error.value = "";
   try {
@@ -210,6 +406,7 @@ async function openPaper(id: number): Promise<void> {
     reviewScore.value = 5;
     reviewContent.value = "";
     root.value?.scrollTo({ top: 0, behavior: "smooth" });
+    void loadDiscussion(id);
   } catch (err) {
     fail(err);
   } finally {
@@ -218,7 +415,14 @@ async function openPaper(id: number): Promise<void> {
 }
 
 function closePaper(): void {
+  stopSalonStream();
+  void refreshUserStats();
   detail.value = null;
+  salonMessages.value = [];
+  salonText.value = "";
+  salonError.value = "";
+  salonStreamText.value = "";
+  salonStatus.value = "";
   void loadPapers();
 }
 
@@ -298,12 +502,17 @@ async function submitReview(): Promise<void> {
 }
 
 async function logout(): Promise<void> {
+  stopSalonStream();
+  memberOpen.value = false;
   try {
     await logoutScholar();
   } catch {
     // token 已失效时也照常清理本地状态
   }
   clearSession();
+  if (detail.value) {
+    void loadDiscussion(detail.value.id);
+  }
   scope.value = "all";
   if (detail.value) {
     detail.value.favorited = false;
@@ -348,6 +557,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopSalonStream();
   window.removeEventListener("keydown", onKey);
   window.clearTimeout(filterTimer);
   window.clearTimeout(noticeTimer);
@@ -371,7 +581,19 @@ onBeforeUnmount(() => {
 
       <div class="stars-account">
         <template v-if="user">
+          <StarsAvatar
+            :name="user.nickname"
+            :member="userStats?.is_member"
+            size="sm"
+          />
           <span class="account-name">{{ user.nickname }}</span>
+          <button class="balance-chip" type="button" @click="memberOpen = true">
+            {{
+              userStats?.is_member
+                ? `余额 ¥${money(userStats.balance_cents)}`
+                : "开通会员"
+            }}
+          </button>
           <span class="account-meta">
             收录 {{ userStats?.favorites ?? 0 }} · 投稿 {{ userStats?.submissions ?? 0 }}
           </span>
@@ -386,7 +608,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <main class="stars-main">
+    <main class="stars-main" :class="{ 'detail-main': detail }">
       <div v-if="notice" class="stars-notice" role="status">{{ notice }}</div>
       <div v-if="error" class="stars-error" role="status">
         <span>{{ error }}</span>
@@ -400,8 +622,9 @@ onBeforeUnmount(() => {
           ← 返回本期目录
         </button>
 
-        <article class="paper-detail">
-          <header class="detail-head">
+        <div class="paper-detail-layout">
+          <article class="paper-detail">
+            <header class="detail-head">
             <div class="detail-kicker">
               {{ detail.field }}
               <span aria-hidden="true">·</span>
@@ -543,7 +766,150 @@ onBeforeUnmount(() => {
               你已提交过评审意见。本刊原则上不接受同一审稿人重复评审。
             </p>
           </section>
-        </article>
+          </article>
+
+          <aside class="salon-rail" aria-label="学术沙龙">
+            <section class="salon-section">
+              <div class="salon-heading">
+              <h2>学术沙龙</h2>
+              <span>AI SALON · {{ salonMessages.length }} 条发言</span>
+              <button
+                class="salon-refresh"
+                type="button"
+                :disabled="salonLoading || salonStreaming"
+                @click="loadDiscussion(detail.id)"
+              >
+                刷新
+              </button>
+            </div>
+            <p class="salon-note">
+              值班编辑由 AI 扮演，只记得这篇论文和本沙龙的讨论；仅会员可发言，
+              每次发言扣除 ¥{{ money(salonPrice) }}。
+            </p>
+
+            <div v-if="salonLoading" class="salon-hint">正在调取沙龙记录…</div>
+            <div v-else ref="salonListEl" class="salon-list">
+              <div
+                v-for="message in salonMessages"
+                :key="message.id"
+                class="salon-message"
+                :class="{ ai: message.role === 'assistant' }"
+              >
+                <StarsAvatar
+                  :name="message.author.nickname"
+                  :ai="message.role === 'assistant'"
+                  :member="message.author.is_member"
+                />
+                <div class="salon-bubble">
+                  <div class="salon-meta">
+                    <strong>{{ message.author.nickname }}</strong>
+                    <span v-if="message.author.affiliation" class="salon-affiliation">
+                      {{ message.author.affiliation }}
+                    </span>
+                    <span v-if="message.role === 'assistant'" class="ai-badge">AI</span>
+                    <span v-else-if="message.author.is_member" class="member-badge">
+                      会员
+                    </span>
+                    <span class="salon-time">{{ relativeTime(message.created_at) }}</span>
+                  </div>
+                  <p class="salon-content">{{ message.content }}</p>
+                </div>
+              </div>
+
+              <div v-if="salonStreaming" class="salon-message ai streaming">
+                <StarsAvatar name="值班编辑" ai />
+                <div class="salon-bubble">
+                  <div class="salon-meta">
+                    <strong>值班编辑</strong>
+                    <span class="ai-badge">AI</span>
+                    <span class="salon-time">正在发言</span>
+                  </div>
+                  <p class="salon-content">
+                    <template v-if="salonStreamText">{{ salonStreamText }}</template>
+                    <template v-else>
+                      {{ salonStatus || "值班编辑正在翻阅论文…" }}
+                    </template>
+                    <span class="salon-caret" aria-hidden="true"></span>
+                  </p>
+                </div>
+              </div>
+
+              <p
+                v-if="!salonMessages.length && !salonStreaming"
+                class="salon-empty"
+              >
+                沙龙尚未开讲。第一位发言的学者将获得值班编辑的全部注意。
+              </p>
+            </div>
+
+            <p v-if="salonError" class="salon-error">{{ salonError }}</p>
+
+            <div class="salon-composer">
+              <template v-if="!user">
+                <button
+                  class="text-btn accent"
+                  type="button"
+                  @click="openAuth('login')"
+                >
+                  登录后参加学术沙龙
+                </button>
+              </template>
+              <template v-else-if="!userStats?.is_member">
+                <div class="salon-gate">
+                  <span>学术沙龙仅对会员开放。充值 1 元即可入会，并按次计费。</span>
+                  <button
+                    class="small-primary"
+                    type="button"
+                    @click="memberOpen = true"
+                  >
+                    充值入会
+                  </button>
+                </div>
+              </template>
+              <template v-else-if="(userStats?.balance_cents ?? 0) < salonPrice">
+                <div class="salon-gate">
+                  <span>
+                    余额不足：本次发言需要 ¥{{ money(salonPrice) }}，当前余额
+                    ¥{{ money(userStats?.balance_cents ?? 0) }}。
+                  </span>
+                  <button
+                    class="small-primary"
+                    type="button"
+                    @click="memberOpen = true"
+                  >
+                    去充值
+                  </button>
+                </div>
+              </template>
+              <template v-else>
+                <textarea
+                  v-model="salonText"
+                  rows="3"
+                  maxlength="1000"
+                  :disabled="salonStreaming"
+                  placeholder="就这篇论文向值班编辑提问，或发表你的学术意见…"
+                  @keydown.enter.exact.prevent="sendSalon"
+                ></textarea>
+                <div class="salon-send-row">
+                  <span>
+                    本次发言 ¥{{ money(salonPrice) }} · 余额
+                    ¥{{ money(userStats?.balance_cents ?? 0) }}（还可发言
+                    {{ repliesLeft }} 次）
+                  </span>
+                  <button
+                    class="small-primary"
+                    type="button"
+                    :disabled="salonStreaming || !salonText.trim()"
+                    @click="sendSalon"
+                  >
+                    {{ salonStreaming ? "值班编辑思考中…" : "发言" }}
+                  </button>
+                </div>
+              </template>
+            </div>
+            </section>
+          </aside>
+        </div>
       </template>
 
       <template v-else>
@@ -673,6 +1039,15 @@ onBeforeUnmount(() => {
       @close="composeOpen = false"
       @created="onCreated"
     />
+    <StarsMemberModal
+      v-if="memberOpen && user && userStats"
+      :user="user"
+      :stats="userStats"
+      :price-cents="salonPrice"
+      :tiers="meta?.recharge_tiers ?? [100, 500, 2000]"
+      @close="memberOpen = false"
+      @updated="onRecharged"
+    />
   </div>
 </template>
 
@@ -774,6 +1149,22 @@ onBeforeUnmount(() => {
   color: var(--muted);
 }
 
+.balance-chip {
+  padding: 4px 8px;
+  border: 1px solid rgba(180, 132, 43, 0.45);
+  background: rgba(180, 132, 43, 0.08);
+  color: #7a5a1e;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.balance-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .text-btn {
   padding: 2px 0;
   border: 0;
@@ -812,6 +1203,10 @@ onBeforeUnmount(() => {
   max-width: 980px;
   margin: 0 auto;
   padding: 34px 32px 54px;
+}
+
+.stars-main.detail-main {
+  max-width: 1240px;
 }
 
 .stars-notice {
@@ -1131,6 +1526,105 @@ onBeforeUnmount(() => {
 .paper-detail {
   max-width: 780px;
   margin: 0 auto;
+}
+
+.paper-detail-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 352px;
+  gap: 30px;
+  align-items: start;
+}
+
+.paper-detail-layout .paper-detail {
+  max-width: none;
+  margin: 0;
+}
+
+.salon-rail {
+  min-width: 0;
+}
+
+@media (min-width: 1021px) {
+  .salon-rail {
+    position: sticky;
+    top: 72px;
+  }
+
+  .salon-rail .salon-section {
+    display: flex;
+    flex-direction: column;
+    height: clamp(380px, calc(100vh - 96px), 860px);
+    margin-top: 0;
+    padding: 0;
+    border: 1px solid var(--line-strong);
+    background: rgba(251, 248, 241, 0.55);
+  }
+
+  .salon-rail .salon-heading {
+    padding: 13px 14px 0;
+  }
+
+  .salon-rail .salon-note {
+    padding: 0 14px;
+  }
+
+  .salon-rail .salon-list {
+    flex: 1;
+    min-height: 0;
+    margin-top: 8px;
+    padding: 0 14px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .salon-rail .salon-message {
+    gap: 9px;
+    padding: 12px 0;
+  }
+
+  .salon-rail .salon-content {
+    font-size: 12.5px;
+    line-height: 1.8;
+  }
+
+  .salon-rail .salon-composer {
+    margin-top: 0;
+    padding: 10px 14px 12px;
+    border: 0;
+    border-top: 1px solid var(--line);
+    background: transparent;
+  }
+
+  .salon-rail .salon-error {
+    margin: 0 14px 10px;
+  }
+
+  .salon-rail .salon-hint,
+  .salon-rail .salon-empty {
+    padding: 18px 0;
+  }
+}
+
+@media (max-width: 1020px) {
+  .stars-main.detail-main {
+    max-width: 980px;
+  }
+
+  .paper-detail-layout {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+
+  .paper-detail-layout .paper-detail {
+    max-width: 780px;
+    margin: 0 auto;
+  }
+
+  .salon-rail {
+    width: 100%;
+    max-width: 780px;
+    margin: 0 auto;
+  }
 }
 
 .detail-head {
@@ -1475,6 +1969,238 @@ onBeforeUnmount(() => {
   margin-top: 16px;
 }
 
+.salon-section {
+  margin-top: 42px;
+  padding-top: 22px;
+  border-top: 3px double var(--line-strong);
+}
+
+.salon-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.salon-heading h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.salon-heading > span {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+}
+
+.salon-refresh {
+  margin-left: auto;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.salon-refresh:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.salon-refresh:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.salon-note {
+  margin: 7px 0 0;
+  font-size: 10.5px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.salon-list {
+  margin-top: 8px;
+}
+
+.salon-message {
+  display: flex;
+  gap: 12px;
+  padding: 15px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.salon-bubble {
+  flex: 1;
+  min-width: 0;
+}
+
+.salon-message.ai .salon-bubble {
+  padding: 10px 13px;
+  border-left: 2px solid var(--accent);
+  background: rgba(166, 58, 43, 0.035);
+}
+
+.salon-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 9px;
+}
+
+.salon-meta strong {
+  font-family: var(--font-serif);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.salon-affiliation {
+  font-size: 9.5px;
+  color: var(--muted);
+}
+
+.ai-badge {
+  padding: 1px 5px;
+  border: 1px solid rgba(166, 58, 43, 0.35);
+  background: rgba(166, 58, 43, 0.07);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 7.5px;
+  letter-spacing: 0.06em;
+}
+
+.member-badge {
+  padding: 1px 5px;
+  border: 1px solid rgba(180, 132, 43, 0.4);
+  background: rgba(180, 132, 43, 0.08);
+  color: #7a5a1e;
+  font-size: 8px;
+  letter-spacing: 0.04em;
+}
+
+.salon-time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 8px;
+  color: var(--muted);
+}
+
+.salon-content {
+  margin: 7px 0 0;
+  overflow-wrap: break-word;
+  font-family: var(--font-serif);
+  font-size: 13.5px;
+  line-height: 1.9;
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+}
+
+.salon-caret {
+  display: inline-block;
+  width: 6px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -0.12em;
+  background: var(--accent);
+  animation: salon-blink 1.05s steps(1) infinite;
+}
+
+@keyframes salon-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.salon-hint {
+  padding: 24px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.salon-empty {
+  margin: 0;
+  padding: 20px 0;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--font-serif);
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--muted);
+}
+
+.salon-error {
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--danger);
+  background: rgba(158, 47, 36, 0.06);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--danger);
+}
+
+.salon-composer {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line-strong);
+  background: rgba(251, 248, 241, 0.5);
+}
+
+.salon-composer textarea {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 13px;
+  line-height: 1.8;
+  resize: vertical;
+}
+
+.salon-composer textarea:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.salon-send-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 9px;
+}
+
+.salon-send-row > span {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+
+.salon-gate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
 .stars-footer {
   padding: 26px 20px 34px;
   border-top: 1px solid var(--line);
@@ -1558,6 +2284,32 @@ onBeforeUnmount(() => {
   .review-time {
     margin-left: 0;
   }
+
+  .salon-message {
+    gap: 10px;
+  }
+
+  .salon-time {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .stars-brandtext {
+    display: none;
+  }
+
+  .stars-brandline {
+    padding-left: 10px;
+  }
+
+  .stars-account {
+    gap: 8px;
+  }
+
+  .account-name {
+    display: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1565,6 +2317,10 @@ onBeforeUnmount(() => {
   .small-primary,
   .fav-btn {
     transition: none;
+  }
+
+  .salon-caret {
+    animation: none;
   }
 }
 </style>

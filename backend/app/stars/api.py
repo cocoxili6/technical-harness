@@ -1,20 +1,27 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import re
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from ..config import get_settings
+from . import salon
 from .store import (
     FIELDS,
     VERDICTS,
     AlreadyReviewed,
+    InsufficientBalance,
+    NotMember,
     PaperNotFound,
     SelfReview,
     StarsStore,
+    UserNotFound,
     UsernameTaken,
 )
 
@@ -24,6 +31,8 @@ settings = get_settings()
 store = StarsStore(settings)
 
 stars_router = APIRouter(prefix="/api/stars", tags=["stars"])
+
+RECHARGE_TIERS = (100, 500, 2000)
 
 
 def init_stars() -> None:
@@ -95,6 +104,22 @@ class PaperIn(BaseModel):
         return value
 
 
+class SalonIn(BaseModel):
+    message: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("message")
+    @classmethod
+    def _strip_message(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("发言不能为空")
+        return value
+
+
+class RechargeIn(BaseModel):
+    amount_cents: int = Field(ge=1, le=100000)
+
+
 class ReviewIn(BaseModel):
     verdict: str
     score: int = Field(ge=1, le=5)
@@ -130,9 +155,29 @@ def require_user(user: Optional[Dict[str, Any]] = Depends(optional_user)) -> Dic
     return user
 
 
+def _membership_payload(user_id: int) -> Dict[str, Any]:
+    return {
+        "stats": store.user_stats(user_id),
+        "price_cents": settings.stars_salon_price_cents,
+        "tiers": list(RECHARGE_TIERS),
+    }
+
+
+def _sse(event: str, data: Dict[str, Any]) -> str:
+    return "event: {}\ndata: {}\n\n".format(
+        event, json.dumps(data, ensure_ascii=False)
+    )
+
+
 @stars_router.get("/overview", dependencies=[Depends(ensure_db)])
 def stars_overview() -> Dict[str, Any]:
-    return {"overview": store.overview(), "fields": FIELDS, "verdicts": VERDICTS}
+    return {
+        "overview": store.overview(),
+        "fields": FIELDS,
+        "verdicts": VERDICTS,
+        "salon_price_cents": settings.stars_salon_price_cents,
+        "recharge_tiers": list(RECHARGE_TIERS),
+    }
 
 
 @stars_router.post("/register", dependencies=[Depends(ensure_db)])
@@ -168,6 +213,27 @@ def stars_logout(
 @stars_router.get("/me", dependencies=[Depends(ensure_db)])
 def stars_me(user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
     return {"user": user, "stats": store.user_stats(user["id"])}
+
+
+@stars_router.get("/membership", dependencies=[Depends(ensure_db)])
+def stars_membership(user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
+    return _membership_payload(user["id"])
+
+
+@stars_router.post("/recharge", dependencies=[Depends(ensure_db)])
+def stars_recharge(
+    payload: RechargeIn, user: Dict[str, Any] = Depends(require_user)
+) -> Dict[str, Any]:
+    if payload.amount_cents not in RECHARGE_TIERS:
+        raise HTTPException(
+            status_code=422, detail="仅支持 1 元、5 元、20 元三档模拟充值。"
+        )
+    stats = store.recharge(user["id"], payload.amount_cents)
+    return {
+        "stats": stats,
+        "price_cents": settings.stars_salon_price_cents,
+        "tiers": list(RECHARGE_TIERS),
+    }
 
 
 @stars_router.get("/papers", dependencies=[Depends(ensure_db)])
@@ -206,6 +272,118 @@ def stars_paper(
     if paper is None:
         raise HTTPException(status_code=404, detail="本期目录中没有这篇论文。")
     return paper
+
+
+@stars_router.get("/papers/{paper_id}/discussion", dependencies=[Depends(ensure_db)])
+def stars_discussion(
+    paper_id: int,
+    user: Optional[Dict[str, Any]] = Depends(optional_user),
+) -> Dict[str, Any]:
+    if store.paper_context(paper_id) is None:
+        raise HTTPException(status_code=404, detail="本期目录中没有这篇论文。")
+    stats = store.user_stats(user["id"]) if user else None
+    return {
+        "messages": store.salon_messages(paper_id),
+        "price_cents": settings.stars_salon_price_cents,
+        "balance_cents": stats["balance_cents"] if stats else None,
+        "is_member": bool(stats["is_member"]) if stats else False,
+    }
+
+
+@stars_router.post(
+    "/papers/{paper_id}/discussion/stream", dependencies=[Depends(ensure_db)]
+)
+async def stars_salon_stream(
+    paper_id: int,
+    payload: SalonIn,
+    user: Dict[str, Any] = Depends(require_user),
+) -> StreamingResponse:
+    price = settings.stars_salon_price_cents
+    try:
+        message, balance_after = store.reserve_salon_turn(
+            paper_id, user["id"], payload.message, price
+        )
+    except PaperNotFound:
+        raise HTTPException(status_code=404, detail="本期目录中没有这篇论文。")
+    except NotMember:
+        raise HTTPException(
+            status_code=403, detail="学术沙龙仅对会员开放，请先在会员中心充值。"
+        )
+    except InsufficientBalance:
+        raise HTTPException(
+            status_code=402,
+            detail="余额不足，本次发言需要 ¥{:.2f}。".format(price / 100),
+        )
+    except UserNotFound:
+        raise HTTPException(status_code=404, detail="学者档案不存在。")
+
+    async def events():
+        yield _sse(
+            "meta",
+            {
+                "message": message,
+                "price_cents": price,
+                "balance_cents": balance_after,
+            },
+        )
+        yield _sse("status", {"text": "值班编辑正在翻阅论文与讨论记录…"})
+
+        settled = False
+        refunded = False
+
+        def refund_once() -> Optional[int]:
+            nonlocal refunded
+            if refunded:
+                return None
+            refunded = True
+            try:
+                return store.refund_salon_turn(paper_id, user["id"], price)
+            except Exception:
+                logger.exception("stars salon refund failed")
+                return None
+
+        try:
+            async with salon.paper_lock(paper_id):
+                paper = store.paper_context(paper_id)
+                if paper is None:
+                    raise PaperNotFound(paper_id)
+                history = store.salon_context(paper_id, limit=salon.HISTORY_LIMIT)
+                parts: List[str] = []
+                async for chunk in salon.stream_reply(
+                    paper, history, payload.message, settings
+                ):
+                    parts.append(chunk)
+                    yield _sse("token", {"text": chunk})
+                reply_text = "".join(parts).strip()
+                if not reply_text:
+                    raise RuntimeError("empty salon reply")
+                reply = store.add_salon_reply(paper_id, reply_text)
+                settled = True
+                yield _sse(
+                    "done", {"reply": reply, "balance_cents": balance_after}
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("stars salon generation failed: %s", exc)
+            balance = refund_once()
+            settled = True
+            yield _sse(
+                "error",
+                {
+                    "message": "值班编辑暂时离席，本次发言已退回余额。",
+                    "balance_cents": balance,
+                },
+            )
+        finally:
+            if not settled:
+                refund_once()
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+    )
 
 
 @stars_router.post("/papers/{paper_id}/favorite", dependencies=[Depends(ensure_db)])

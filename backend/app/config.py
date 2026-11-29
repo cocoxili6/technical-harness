@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     mysql_database: str = "yantu_stars"
     mysql_ssl: bool = False
     stars_session_days: int = 30
+    stars_salon_price_cents: int = 2
 
     @property
     def llm_configured(self) -> bool:

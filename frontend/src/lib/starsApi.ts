@@ -1,7 +1,10 @@
 import type {
+  StarsDiscussion,
+  StarsMembership,
   StarsMeta,
   StarsPaperDetail,
   StarsPaperSummary,
+  StarsSalonMessage,
   StarsScope,
   StarsSessionPayload,
   StarsSort,
@@ -173,4 +176,151 @@ export function createStarsReview(
     `/api/stars/papers/${paperId}/reviews`,
     jsonBody(input),
   );
+}
+
+export function getStarsDiscussion(paperId: number): Promise<StarsDiscussion> {
+  return starsRequest<StarsDiscussion>(
+    `/api/stars/papers/${paperId}/discussion`,
+  );
+}
+
+export function getStarsMembership(): Promise<StarsMembership> {
+  return starsRequest<StarsMembership>("/api/stars/membership");
+}
+
+export function rechargeStars(amountCents: number): Promise<StarsMembership> {
+  return starsRequest<StarsMembership>(
+    "/api/stars/recharge",
+    jsonBody({ amount_cents: amountCents }),
+  );
+}
+
+export interface StarsSalonHandlers {
+  onMeta?: (data: {
+    message: StarsSalonMessage;
+    price_cents: number;
+    balance_cents: number;
+  }) => void;
+  onStatus?: (data: { text: string }) => void;
+  onToken?: (data: { text: string }) => void;
+  onDone?: (data: { reply: StarsSalonMessage; balance_cents: number }) => void;
+  onError?: (data: { message: string; balance_cents: number | null }) => void;
+}
+
+interface SalonSseEvent {
+  event: string;
+  data: Record<string, unknown>;
+}
+
+function parseSalonEvent(block: string): SalonSseEvent | null {
+  let event = "message";
+  const dataLines: string[] = [];
+
+  for (const rawLine of block.split(/\r?\n/)) {
+    if (!rawLine || rawLine.startsWith(":")) continue;
+    const separator = rawLine.indexOf(":");
+    const field = separator === -1 ? rawLine : rawLine.slice(0, separator);
+    let value = separator === -1 ? "" : rawLine.slice(separator + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "event") event = value;
+    else if (field === "data") dataLines.push(value);
+  }
+
+  if (dataLines.length === 0) return null;
+  try {
+    return {
+      event,
+      data: JSON.parse(dataLines.join("\n")) as Record<string, unknown>,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function dispatchSalon(event: SalonSseEvent, handlers: StarsSalonHandlers): void {
+  const data = event.data;
+  switch (event.event) {
+    case "meta":
+      if (data.message) {
+        handlers.onMeta?.(data as unknown as Parameters<NonNullable<StarsSalonHandlers["onMeta"]>>[0]);
+      }
+      break;
+    case "status":
+      if (typeof data.text === "string") handlers.onStatus?.({ text: data.text });
+      break;
+    case "token":
+      if (typeof data.text === "string") handlers.onToken?.({ text: data.text });
+      break;
+    case "done":
+      if (data.reply) {
+        handlers.onDone?.(data as unknown as Parameters<NonNullable<StarsSalonHandlers["onDone"]>>[0]);
+      }
+      break;
+    case "error":
+      handlers.onError?.({
+        message:
+          typeof data.message === "string" ? data.message : "发言失败，请重试。",
+        balance_cents:
+          typeof data.balance_cents === "number" ? data.balance_cents : null,
+      });
+      break;
+    default:
+      break;
+  }
+}
+
+export async function streamStarsSalon(
+  paperId: number,
+  message: string,
+  handlers: StarsSalonHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+  };
+  if (token) headers["X-Stars-Token"] = token;
+
+  const response = await fetch(
+    `${API_BASE}/api/stars/papers/${paperId}/discussion/stream`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ message }),
+      signal,
+    },
+  );
+  if (!response.ok) {
+    throw await errorFromResponse(response);
+  }
+  if (!response.body) {
+    throw new Error("当前浏览器不支持流式响应。");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        const parsed = parseSalonEvent(block);
+        if (parsed) dispatchSalon(parsed, handlers);
+      }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      const parsed = parseSalonEvent(buffer);
+      if (parsed) dispatchSalon(parsed, handlers);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  }
 }
