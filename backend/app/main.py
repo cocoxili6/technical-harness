@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from pydantic import BaseModel, Field
 from pymysql import MySQLError
 
@@ -234,6 +235,18 @@ def graph_config(user_id: UUID, thread_id: UUID) -> dict:
             "checkpoint_ns": f"user:{user_id}",
         },
         "recursion_limit": 14,
+    }
+
+
+def state_config(config: dict) -> dict:
+    # LangGraph 把 config 里的 checkpoint_ns 当作子图路径解析，
+    # 显式带上已编译的 checkpointer 才会按命名空间直接读取检查点
+    checkpointer = get_checkpointer()
+    if checkpointer is None:
+        return config
+    return {
+        **config,
+        "configurable": {**config["configurable"], CONFIG_KEY_CHECKPOINTER: checkpointer},
     }
 
 
@@ -521,7 +534,7 @@ async def live_stream(
                 user_id, UUID(record.id), "assistant", answer,
                 sources=sources, trace=trace,
             )
-            state = await agent.aget_state(config)
+            state = await agent.aget_state(state_config(config))
             values = state.values if state else {}
             catalog = values.get("paper_catalog") or []
             await context_repository.upsert_papers(user_id, UUID(record.id), catalog)
