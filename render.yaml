@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: yantu-harness-api
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: DEEPSEEK_BASE_URL
+        value: https://open.bigmodel.cn/api/paas/v4
+      - key: DEEPSEEK_MODEL
+        value: glm-4-flash
+      - key: SUPABASE_URL
+        value: https://ibkuiefrziioonvevlko.supabase.co
+      - key: SUPABASE_JWKS_URL
+        value: https://ibkuiefrziioonvevlko.supabase.co/auth/v1/.well-known/jwks.json
+      - key: SUPABASE_JWT_AUDIENCE
+        value: authenticated
+      - key: SUPABASE_DB_URL
+        sync: false
+      - key: HARNESS_SHARED_TOKEN
+        sync: false
