@@ -12,9 +12,9 @@ services:
       - key: DEEPSEEK_API_KEY
         sync: false
       - key: DEEPSEEK_BASE_URL
-        value: https://open.bigmodel.cn/api/paas/v4
+        value: https://api.deepseek.com/v1
       - key: DEEPSEEK_MODEL
-        value: glm-4-flash
+        value: deepseek-chat
       - key: SUPABASE_URL
         value: https://ibkuiefrziioonvevlko.supabase.co
       - key: SUPABASE_JWKS_URL
@@ -23,5 +23,5 @@ services:
         value: authenticated
       - key: SUPABASE_DB_URL
         sync: false
-      - key: HARNESS_SHARED_TOKEN
+      - key: CORS_ORIGINS
         sync: false
